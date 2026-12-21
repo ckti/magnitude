@@ -182,8 +182,13 @@ pub struct ComputeCapability {
 }
 
 impl ComputeCapability {
-    /// The emission floor: PTX for `sm_80` runs forward-compatibly on every
-    /// later device.
+    /// Minimum admitted compute capability: Kepler GK210 (`sm_37`, e.g. Tesla
+    /// K80) under CUDA 11.4+/11.8 with software emulation of post-Kepler PTX
+    /// intrinsics.
+    pub const SM37: Self = Self { major: 3, minor: 7 };
+
+    /// The native Tensor-Core emission floor: PTX for `sm_80` runs
+    /// forward-compatibly on every Ampere and later device.
     pub const SM80: Self = Self { major: 8, minor: 0 };
 
     /// The first member of NVIDIA's Blackwell 10.x family. Family-specific
@@ -240,6 +245,10 @@ impl DriverApiVersion {
     /// R525 for CUDA 12 on Linux and Windows x64, R580 for CUDA 13 on Windows
     /// ARM64). It also covers the PTX 7.1 of generated kernels (CUDA 11.1).
     pub const MINIMUM: Self = Self(nvrtc::BUNDLED_MAJOR * 1000);
+    /// The oldest driver admitted when paired with an explicit CUDA 11 NVRTC
+    /// override (`SEISMIC_NVRTC_DIRECTORY`): CUDA 11.4 (Driver R470, the final
+    /// driver branch for Kepler `sm_37` and the first with `cuDeviceGetUuid_v2`).
+    pub const LEGACY_MINIMUM: Self = Self(11_040);
     /// The 32 KiB kernel parameter space arrived with CUDA 12.1.
     pub const LARGE_PARAMETERS_MINIMUM: Self = Self(12_010);
     /// CUDA 12.9 carries PTX ISA 8.8, the first PTX revision with the
@@ -293,9 +302,9 @@ fn admit_device_with(
     formation: impl FnOnce() -> Result<nvrtc::Formation, nvrtc::NvrtcError>,
     graph_support: impl FnOnce() -> Result<(), crate::graph_cost::GraphSupportError>,
 ) -> Result<(), TargetError> {
-    if compute_capability < ComputeCapability::SM80 {
+    if compute_capability < ComputeCapability::SM37 {
         return Err(TargetError::UnsupportedDevice(format!(
-            "{name}: compute capability {compute_capability} is below the sm_80 emission floor"
+            "{name}: compute capability {compute_capability} is below the sm_37 admission floor"
         )));
     }
     admit_driver(driver_api)?;
@@ -332,15 +341,16 @@ fn admit_device_with(
     Ok(())
 }
 
-/// The driver floor of the backend: below it, the bundled NVRTC's CUBIN is
-/// not guaranteed to load.
+/// The hard driver floor of the backend (`DriverApiVersion::LEGACY_MINIMUM`,
+/// CUDA 11.4 / R470): below it, `cuDeviceGetUuid_v2` and PTX 7.1 are absent.
+/// Bundled NVRTC 12/13 still enforces its own major floor via
+/// `Formation::check_driver_api`.
 fn admit_driver(driver_api: DriverApiVersion) -> Result<(), TargetError> {
-    if driver_api < DriverApiVersion::MINIMUM {
+    if driver_api < DriverApiVersion::LEGACY_MINIMUM {
         return Err(TargetError::UnsupportedDriver(format!(
-            "driver API {driver_api} is below {}: the bundled NVRTC {} requires a CUDA {} driver",
-            DriverApiVersion::MINIMUM,
-            nvrtc::BUNDLED_MAJOR,
-            nvrtc::BUNDLED_MAJOR,
+            "driver API {driver_api} is below {}: requires at least a CUDA {} driver",
+            DriverApiVersion::LEGACY_MINIMUM,
+            DriverApiVersion::LEGACY_MINIMUM,
         )));
     }
     Ok(())
@@ -398,6 +408,27 @@ impl PtxTarget {
         architecture: 100,
         feature_set: PtxFeatureSet::Family,
     };
+
+    /// Resolve the PTX virtual target for a device's compute capability and
+    /// driver API version. Pre-`sm_80` devices emit PTX 7.1 for their exact
+    /// architecture (e.g. `sm_37` on Tesla K80 under Driver 470 / CUDA 11.4).
+    pub fn for_device(
+        compute_capability: ComputeCapability,
+        driver_api: DriverApiVersion,
+    ) -> Self {
+        if in_blackwell_100_family(compute_capability, driver_api) {
+            Self::BLACKWELL_100_FAMILY
+        } else if compute_capability >= ComputeCapability::SM80 {
+            Self::BASELINE
+        } else {
+            Self {
+                isa_major: 7,
+                isa_minor: 1,
+                architecture: compute_capability.architecture() as u16,
+                feature_set: PtxFeatureSet::Baseline,
+            }
+        }
+    }
 
     pub fn header(self) -> String {
         format!(
@@ -861,11 +892,7 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
         })?);
     admit_device(ordinal, &hardware, compute_capability, driver_api)?;
     let blackwell_100_family = in_blackwell_100_family(compute_capability, driver_api);
-    let ptx = if blackwell_100_family {
-        PtxTarget::BLACKWELL_100_FAMILY
-    } else {
-        PtxTarget::BASELINE
-    };
+    let ptx = PtxTarget::for_device(compute_capability, driver_api);
     let tensor_memory = if blackwell_100_family {
         // PTX ISA 8.8, Tensor Memory §§9.7.18.1–9.7.18.1.2:
         // sm_100f has 512 columns by 128 32-bit lanes per CTA and
@@ -1359,6 +1386,11 @@ const PROBE_ENTRIES: [&str; 11] = [
 ];
 
 fn probe_source(target: PtxTarget) -> String {
+    let matrix_probe = if target.architecture >= 80 {
+        ".visible .entry probe_matrix(.param .u64 output) { .reg .u64 %p; .reg .b32 %a<4>, %b<2>; .reg .f32 %d<4>; .reg .u32 %i; .reg .pred %q; ld.param.u64 %p, [output]; mov.b32 %a0, 0; mov.b32 %a1, 0; mov.b32 %a2, 0; mov.b32 %a3, 0; mov.b32 %b0, 0; mov.b32 %b1, 0; mov.f32 %d0, 0f00000000; mov.f32 %d1, 0f00000000; mov.f32 %d2, 0f00000000; mov.f32 %d3, 0f00000000; mov.u32 %i, 0; L_matrix: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0,%d1,%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1,%d2,%d3}; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 32768; @%q bra L_matrix; st.global.f32 [%p], %d0; ret; }\n"
+    } else {
+        ".visible .entry probe_matrix(.param .u64 output) { .reg .u64 %p; .reg .f32 %a, %b, %d; .reg .u32 %i; .reg .pred %q; ld.param.u64 %p, [output]; mov.f32 %a, 0f3f800000; mov.f32 %b, 0f3f800000; mov.f32 %d, 0f00000000; mov.u32 %i, 0; L_matrix: fma.rn.f32 %d, %a, %b, %d; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 32768; @%q bra L_matrix; st.global.f32 [%p], %d; ret; }\n"
+    };
     format!(
         "{}\
 .visible .entry probe_empty(.param .u64 output) {{ ret; }}\n\
@@ -1374,9 +1406,10 @@ L_instruction: add.u32 %x, %x, 1; add.u32 %i, %i, 1; setp.lt.u32 %p0, %i, 167772
 .visible .entry probe_atomic(.param .u64 output) {{ .reg .u64 %p; .reg .u32 %i, %x; .reg .pred %q; ld.param.u64 %p, [output]; mov.u32 %i, 0; L_atomic: atom.global.add.u32 %x, [%p], 1; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 65536; @%q bra L_atomic; ret; }}\n\
 .visible .entry probe_barrier(.param .u64 output) {{ .reg .u32 %i; .reg .pred %q; mov.u32 %i, 0; L_barrier: bar.sync 0; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 65536; @%q bra L_barrier; ret; }}\n\
 .visible .entry probe_subgroup(.param .u64 output) {{ .reg .u64 %p; .reg .u32 %i, %x, %y; .reg .pred %q; ld.param.u64 %p, [output]; mov.u32 %x, %laneid; mov.u32 %i, 0; L_subgroup: shfl.sync.idx.b32 %y, %x, 0, 31, 0xffffffff; mov.b32 %x, %y; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 268435456; @%q bra L_subgroup; st.global.u32 [%p], %x; ret; }}\n\
-.visible .entry probe_matrix(.param .u64 output) {{ .reg .u64 %p; .reg .b32 %a<4>, %b<2>; .reg .f32 %d<4>; .reg .u32 %i; .reg .pred %q; ld.param.u64 %p, [output]; mov.b32 %a0, 0; mov.b32 %a1, 0; mov.b32 %a2, 0; mov.b32 %a3, 0; mov.b32 %b0, 0; mov.b32 %b1, 0; mov.f32 %d0, 0f00000000; mov.f32 %d1, 0f00000000; mov.f32 %d2, 0f00000000; mov.f32 %d3, 0f00000000; mov.u32 %i, 0; L_matrix: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d0,%d1,%d2,%d3}}, {{%a0,%a1,%a2,%a3}}, {{%b0,%b1}}, {{%d0,%d1,%d2,%d3}}; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 32768; @%q bra L_matrix; st.global.f32 [%p], %d0; ret; }}\n\
+{}\
 .visible .entry probe_repack(.param .u64 output) {{ .reg .u64 %p, %o64; .reg .u32 %i, %x, %y, %bid, %lane, %off; .reg .pred %q; ld.param.u64 %p, [output]; mov.u32 %bid, %ctaid.x; mov.u32 %lane, %tid.x; mad.lo.u32 %off, %bid, 128, %lane; cvt.u64.u32 %o64, %off; add.u64 %p, %p, %o64; ld.global.u8 %x, [%p]; mov.u32 %i, 0; L_repack: shl.b32 %y, %x, 4; or.b32 %y, %y, %x; mov.b32 %x, %y; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 1048576; @%q bra L_repack; st.global.u8 [%p], %x; ret; }}\n",
-        target.header()
+        target.header(),
+        matrix_probe,
     )
 }
 
@@ -2711,15 +2744,26 @@ mod floor_tests {
         let floor = major * 1000;
         let expected_version = format!("{major}.0");
         assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(floor));
-        for rejected in [floor - 990, floor - 920, floor - 910] {
+        // `admit_driver` enforces the hard CUDA 11.4 floor (Driver R470);
+        // bundled NVRTC enforces its own major floor via `Formation::check_driver_api`.
+        let legacy = DriverApiVersion::LEGACY_MINIMUM.0;
+        for rejected in [legacy - 30, legacy - 20, legacy - 10] {
             let error = admit_driver(DriverApiVersion(rejected)).unwrap_err();
             assert!(
-                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains(&expected_version)),
+                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains("11.4")),
                 "{error:?}"
             );
         }
+        let bundled = nvrtc::Formation::cubin((major, 9), 89);
+        for rejected in [floor - 990, floor - 920, floor - 910] {
+            let reason = bundled
+                .check_driver_api(DriverApiVersion(rejected))
+                .unwrap_err();
+            assert!(reason.contains(&expected_version), "{reason}");
+        }
         for admitted in [floor, floor + 20, floor + 90, floor + 1000] {
             admit_driver(DriverApiVersion(admitted)).unwrap();
+            bundled.check_driver_api(DriverApiVersion(admitted)).unwrap();
         }
     }
 
@@ -2790,16 +2834,16 @@ mod floor_tests {
                 })
         };
 
-        // Pre-sm_80 and pre-CUDA-12 drivers are rejected before NVRTC or the
+        // Pre-sm_37 and pre-CUDA-11.4 drivers are rejected before NVRTC or the
         // CUDA graph probe is consulted.
-        let turing = ComputeCapability { major: 7, minor: 5 };
+        let kepler_35 = ComputeCapability { major: 3, minor: 5 };
         assert!(matches!(
             admit_device_with(
-                "RTX 2080",
-                turing,
-                DriverApiVersion(12_090),
-                || panic!("pre-sm_80 must not consult NVRTC"),
-                || panic!("pre-sm_80 must not run graph probe"),
+                "Tesla K40",
+                kepler_35,
+                DriverApiVersion(11_040),
+                || panic!("pre-sm_37 must not consult NVRTC"),
+                || panic!("pre-sm_37 must not run graph probe"),
             ),
             Err(TargetError::UnsupportedDevice(_))
         ));
@@ -2807,9 +2851,34 @@ mod floor_tests {
             admit_device_with(
                 "RTX 4090",
                 ComputeCapability { major: 8, minor: 9 },
+                DriverApiVersion(11_020),
+                || panic!("pre-11.4 driver must not consult NVRTC"),
+                || panic!("pre-11.4 driver must not run graph probe"),
+            ),
+            Err(TargetError::UnsupportedDriver(_))
+        ));
+
+        // Tesla K80 (sm_37) with CUDA 11.8 NVRTC on Driver 470 (CUDA 11.4)
+        // resolves to direct sm_37 CUBIN and passes admission.
+        let nvrtc_11_8 = [35, 37, 50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90];
+        admit_device_with(
+            "Tesla K80",
+            ComputeCapability::SM37,
+            DriverApiVersion(11_040),
+            || formation_for(37, (11, 8), &nvrtc_11_8),
+            || Ok(()),
+        )
+        .expect("Tesla K80 sm_37 passes admission with NVRTC 11.8 on CUDA 11.4 driver");
+
+        // Bundled NVRTC 12 CUBIN on a CUDA 11.x driver is rejected by
+        // Formation::check_driver_api before the graph probe runs.
+        assert!(matches!(
+            admit_device_with(
+                "RTX 4090",
+                ComputeCapability { major: 8, minor: 9 },
                 DriverApiVersion(11_080),
-                || panic!("pre-12.0 driver must not consult NVRTC"),
-                || panic!("pre-12.0 driver must not run graph probe"),
+                || formation_for(89, (12, 9), &nvrtc_12_9),
+                || panic!("driver below NVRTC 12 CUBIN floor must not run graph probe"),
             ),
             Err(TargetError::UnsupportedDriver(_))
         ));

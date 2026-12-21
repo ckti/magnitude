@@ -417,12 +417,19 @@ struct AffineHistory {
 static_assert(KEY_BITS == 8 && VALUE_BITS == 4, "the operand decode reads 8-bit key and 4-bit value codes");
 
 __device__ __forceinline__ u32 half_decode(u32 biased, u32 pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
     const u32 scales = __byte_perm(pair, 0, 0x1010);
     const u32 zeros = __byte_perm(pair, 0, 0x3232);
     u32 code, value;
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(code) : "r"(biased), "r"(0x64006400u));
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(code), "r"(scales), "r"(zeros));
     return value;
+#else
+    const float2 sz = seismic_unpack_f16x2(pair);
+    const float c0 = (float)(biased & 0x3FFu);
+    const float c1 = (float)((biased >> 16) & 0x3FFu);
+    return seismic_pack_f16x2(seismic_fma_rn(c0, sz.x, sz.y), seismic_fma_rn(c1, sz.x, sz.y));
+#endif
 }
 
 // Eight 8-bit codes (two words) decoded with their group's (scale, zero)

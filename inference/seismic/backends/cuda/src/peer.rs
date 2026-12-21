@@ -204,6 +204,13 @@ impl PeerContext {
         self.context.driver.version()
     }
 
+    /// Compute capability `(major, minor)` of this context's device.
+    pub fn compute_capability(&self) -> Result<(u32, u32), DriverError> {
+        let major = self.context.driver.attribute(75, self.context.ordinal())?;
+        let minor = self.context.driver.attribute(76, self.context.ordinal())?;
+        Ok((major.max(0) as u32, minor.max(0) as u32))
+    }
+
     /// `cuDeviceCanAccessPeer`: whether this device can directly access
     /// `peer`'s device memory.
     pub fn can_access_peer(&self, peer: &Self) -> Result<bool, DriverError> {
@@ -585,39 +592,13 @@ impl PeerContext {
             let status = unsafe { batch_fn(stream.raw, count, raw_ops.as_mut_ptr(), 0) };
             return self.context.driver.check(status, "stream batch mem op");
         }
-        if !self.context.driver.enqueue.stream_values() {
-            return Err(DriverError {
-                operation: "stream mem op",
-                code: 0,
-                description: "CUDA driver lacks stream memory operations".into(),
-            });
-        }
         for &(kind, addr, val) in ops {
-            let status = match kind {
-                BatchOpKind::WaitGeq => unsafe {
-                    self.context
-                        .enqueue()
-                        .wait_value_32(stream.raw, addr, val, 0)
-                },
-                BatchOpKind::WaitEq => unsafe {
-                    self.context
-                        .enqueue()
-                        .wait_value_32(stream.raw, addr, val, 1)
-                },
-                BatchOpKind::Write => unsafe {
-                    self.context
-                        .enqueue()
-                        .write_value_32(stream.raw, addr, val, 0)
-                },
+            let op = match kind {
+                BatchOpKind::WaitGeq => crate::driver::WordOperation::Wait,
+                BatchOpKind::WaitEq => crate::driver::WordOperation::WaitEq,
+                BatchOpKind::Write => crate::driver::WordOperation::Write,
             };
-            let Some(code) = status else {
-                return Err(DriverError {
-                    operation: "stream mem op",
-                    code: 0,
-                    description: "CUDA driver lacks stream memory operations".into(),
-                });
-            };
-            self.context.driver.check(code, "stream mem op")?;
+            self.context.enqueue_word_op(stream.raw, op, addr, val)?;
         }
         Ok(())
     }

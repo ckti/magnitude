@@ -122,13 +122,16 @@ fn subgroup_supported(
         .collect()
 }
 
-/// `cuda.matrix` on this profile: every implemented signature (the `sm_80`
-/// floor guarantees `mma.sync.m16n8k16`).
+/// `cuda.matrix` on this profile: every implemented signature on `sm_80+`
+/// (which guarantees `mma.sync.m16n8k16`), and none on pre-`sm_80` devices.
 fn matrix_supported(
     specs: &crate::profile::CudaDeviceInfo,
     _limits: &TargetLimits,
     dtypes: &DataTypeSupport,
 ) -> BTreeSet<IntrinsicId> {
+    if specs.compute_capability < crate::profile::ComputeCapability::SM80 {
+        return BTreeSet::new();
+    }
     matrix::implemented()
         .into_iter()
         .filter(|id| {

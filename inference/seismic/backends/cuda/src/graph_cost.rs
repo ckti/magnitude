@@ -49,14 +49,21 @@ const CHAIN: u64 = 1024;
 /// granule of span, and the slope is still what they took.
 const MOST_UNITS: u64 = 1 << 16;
 
-/// The empty kernel a calibration node launches, taking one word, as PTX
-/// (NUL-terminated, as the driver's loader reads it), and its entry.
-/// Targets `PtxTarget::BASELINE` (`sm_80` / PTX 7.1), matching the backend's
-/// admission floor (`ComputeCapability::SM80`) rather than deprecated Maxwell
-/// (`sm_50`) PTX targets.
+/// Build the empty calibration kernel PTX targeting `arch` (`sm_<arch>`).
+fn calibration_kernel_ptx(arch: u32) -> String {
+    format!(
+        ".version 7.1\n.target sm_{arch}\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{{\n\tret;\n}}\n\0"
+    )
+}
+
+/// Entry name of the empty calibration kernel.
+const KERNEL_ENTRY: &str = "seismic_graph";
+
+/// Default `sm_80` calibration kernel for unit tests.
+#[cfg(test)]
 const KERNEL: (&str, &str) = (
     ".version 7.1\n.target sm_80\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{\n\tret;\n}\n\0",
-    "seismic_graph",
+    KERNEL_ENTRY,
 );
 
 /// What a device's instantiated graphs are charged at before [`graph_cost`]
@@ -154,12 +161,25 @@ fn classify_jit_error(error: driver::JitError) -> GraphSupportError {
 /// the probe's resources when no live context is held.
 fn probe_graph_support_live(ordinal: u32) -> Result<(), GraphSupportError> {
     let driver = driver::Driver::load().map_err(GraphSupportError::ProbeFailed)?;
+    let driver_version = driver.version().map_err(classify_driver_error)?;
+    // Legacy CUDA 11.x drivers (e.g. Driver 470 / CUDA 11.4 for Kepler sm_37)
+    // predate CUDA 12 graph APIs (`cuGraphAddKernelNode_v2`,
+    // `cuGraphNodeSetEnabled`); `DirectGraph` transparently replays directly on
+    // the CUDA stream instead of instantiating driver graphs. Drivers claiming
+    // CUDA 12.0+ (including incomplete CUDA 12 shims such as ZLUDA) still must
+    // pass the full graph probe.
+    if driver_version < 12_000 && !driver.supports_native_graphs() {
+        return Ok(());
+    }
     required_graph_symbols(&driver).map_err(GraphSupportError::MissingSymbol)?;
     let ordinal_c = c_int::try_from(ordinal)
         .map_err(|_| GraphSupportError::ProbeFailed(format!("ordinal {ordinal} exceeds the driver ABI")))?;
+    let major = driver.attribute(75, ordinal_c).map_err(classify_driver_error)?;
+    let minor = driver.attribute(76, ordinal_c).map_err(classify_driver_error)?;
+    let target_arch = u32::try_from(major * 10 + minor).unwrap_or(80).min(80);
     let context = driver::Context::retain(driver, ordinal_c).map_err(classify_driver_error)?;
-    let (source, entry) = KERNEL;
-    let (_module, functions) = driver::load_module(&context, source.as_bytes(), &[entry])
+    let source = calibration_kernel_ptx(target_arch);
+    let (_module, functions) = driver::load_module(&context, source.as_bytes(), &[KERNEL_ENTRY])
         .map_err(classify_jit_error)?;
     let mut word = [0u8; 8];
     let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
@@ -218,6 +238,10 @@ fn probe_graph_support_cached(
 /// in the process and kept for the device's ordinal after.
 /// Its kernel forms through `programs`, the device's.
 pub fn graph_cost(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
+    if !device.context().driver.supports_native_graphs() {
+        device.set_graph_cost(GraphCost::None);
+        return Ok(GraphCost::None);
+    }
     let cost = {
         let mut costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cost) = costs.get(&device.ordinal()) {
@@ -497,8 +521,11 @@ impl Holdings {
 fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
     let context = device.context();
     let granule = driver::allocation_granularity(context).map_err(failure)?;
-    let (source, entry) = KERNEL;
-    let entry = ProgramEntry::named(entry);
+    let major = context.driver.attribute(75, context.ordinal()).map_err(failure)?;
+    let minor = context.driver.attribute(76, context.ordinal()).map_err(failure)?;
+    let target_arch = u32::try_from(major * 10 + minor).unwrap_or(80).min(80);
+    let source = calibration_kernel_ptx(target_arch);
+    let entry = ProgramEntry::named(KERNEL_ENTRY);
     let source = ProgramSource {
         text: source.strip_suffix('\0').expect("the kernel's PTX is NUL-terminated").to_owned(),
         entries: vec![entry.clone()],
@@ -603,6 +630,10 @@ mod tests {
         };
         let programs = crate::test_ptx_programs(&opened);
         let device = opened.service;
+        if !device.context().driver.supports_native_graphs() {
+            assert_eq!(graph_cost(&device, &programs).unwrap(), GraphCost::None);
+            return;
+        }
         let first = measure(&device, &programs).unwrap();
         let context = device.context();
         let (source, entry) = KERNEL;
@@ -637,6 +668,10 @@ mod tests {
         };
         let programs = crate::test_ptx_programs(&opened);
         let device = opened.service;
+        if !device.context().driver.supports_native_graphs() {
+            assert_eq!(graph_cost(&device, &programs).unwrap(), GraphCost::None);
+            return;
+        }
         let context = device.context();
         let (source, entry) = KERNEL;
         let (_module, functions) = driver::load_module(context, source.as_bytes(), &[entry]).unwrap();

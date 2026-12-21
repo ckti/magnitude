@@ -53,17 +53,25 @@ pub const DIRECTORY_SETTING: &str = "SEISMIC_NVRTC_DIRECTORY";
 
 /// The NVRTC major versions accepted when [`DIRECTORY_SETTING`] overrides the
 /// installation's runtime directory. [`BUNDLED_MAJOR`] is tried first so a
-/// directory carrying both majors keeps the bundled ABI.
+/// directory carrying multiple majors keeps the bundled ABI; CUDA 11 is
+/// included for legacy GPUs (e.g. Kepler `sm_37` under CUDA 11.8).
 const OVERRIDE_MAJORS: &[u32] = match BUNDLED_MAJOR {
-    12 => &[12, 13],
+    12 => &[12, 13, 11],
     13 => &[13],
     _ => unreachable!(),
 };
 
 /// The NVRTC shared library file name for CUDA `major`.
+/// CUDA 11.2–11.8 share SONAME `libnvrtc.so.11.2` (`nvrtc64_112_0.dll` on Windows).
 fn library_name(major: u32) -> String {
     if cfg!(target_os = "windows") {
-        format!("nvrtc64_{major}0_0.dll")
+        if major == 11 {
+            "nvrtc64_112_0.dll".to_owned()
+        } else {
+            format!("nvrtc64_{major}0_0.dll")
+        }
+    } else if major == 11 {
+        "libnvrtc.so.11.2".to_owned()
     } else {
         format!("libnvrtc.so.{major}")
     }
@@ -397,15 +405,22 @@ impl FormationTarget {
         }
     }
 
-    /// The `-arch=...` value passed to NVRTC.
-    pub fn nvrtc_arch_flag(self) -> String {
+    /// The `-arch=...` value passed to NVRTC for toolkit `release`.
+    /// Architecture-specific suffixes (`sm_90a`, `sm_120a`) were introduced in
+    /// CUDA 12.0; CUDA 11.x uses plain `sm_<architecture>`.
+    pub fn nvrtc_arch_flag_for(self, release_major: u32) -> String {
         match self {
-            Self::Cubin { architecture } => target(architecture),
+            Self::Cubin { architecture } => target_for_release(architecture, release_major),
             Self::Ptx {
                 virtual_architecture,
                 ..
             } => format!("compute_{virtual_architecture}"),
         }
+    }
+
+    /// The `-arch=...` value passed to NVRTC (assuming CUDA 12+).
+    pub fn nvrtc_arch_flag(self) -> String {
+        self.nvrtc_arch_flag_for(12)
     }
 
     /// Whether this formation compiles natively for the `sm_12x` architecture-
@@ -489,7 +504,7 @@ impl std::fmt::Display for Formation {
                 "nvrtc {}.{};{};{}",
                 self.release.0,
                 self.release.1,
-                target(architecture),
+                target_for_release(architecture, self.release.0),
                 self.options.join(" ")
             ),
             FormationTarget::Ptx {
@@ -555,12 +570,17 @@ pub(crate) fn select_target(device_architecture: u32, supported: &[u32]) -> Opti
 /// use every instruction of the device it is compiled for (FP4 block-scaled
 /// MMA on sm_120 and sm_121). The CUBIN runs on that architecture alone, as
 /// every formation's does.
-fn target(architecture: u32) -> String {
-    if architecture_specific(architecture) {
+fn target_for_release(architecture: u32, release_major: u32) -> String {
+    if release_major >= 12 && architecture_specific(architecture) {
         format!("sm_{architecture}a")
     } else {
         format!("sm_{architecture}")
     }
+}
+
+#[cfg(test)]
+fn target(architecture: u32) -> String {
+    target_for_release(architecture, 12)
 }
 
 /// Whether the target of `sm_<architecture>` is its architecture-specific
@@ -770,8 +790,11 @@ impl Nvrtc {
                 "add name expression",
             )?;
         }
-        let arch = CString::new(format!("-arch={}", formation_target.nvrtc_arch_flag()))
-            .expect("no NUL");
+        let arch = CString::new(format!(
+            "-arch={}",
+            formation_target.nvrtc_arch_flag_for(nvrtc.release.0)
+        ))
+        .expect("no NUL");
         let fixed = COMPILE_OPTIONS
             .iter()
             .map(|option| CString::new(*option).expect("no NUL"))
@@ -991,25 +1014,29 @@ mod tests {
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
         {
             assert_eq!(BUNDLED_MAJOR, 12);
-            assert_eq!(OVERRIDE_MAJORS, &[12, 13]);
+            assert_eq!(OVERRIDE_MAJORS, &[12, 13, 11]);
             assert_eq!(library_name(BUNDLED_MAJOR), "nvrtc64_120_0.dll");
         }
         #[cfg(not(target_os = "windows"))]
         {
             assert_eq!(BUNDLED_MAJOR, 12);
-            assert_eq!(OVERRIDE_MAJORS, &[12, 13]);
+            assert_eq!(OVERRIDE_MAJORS, &[12, 13, 11]);
             assert_eq!(library_name(BUNDLED_MAJOR), "libnvrtc.so.12");
         }
 
         if cfg!(target_os = "windows") {
+            assert_eq!(library_name(11), "nvrtc64_112_0.dll");
             assert_eq!(library_name(12), "nvrtc64_120_0.dll");
             assert_eq!(library_name(13), "nvrtc64_130_0.dll");
+            assert_eq!(builtins_library(11, 8), "nvrtc-builtins64_118.dll");
             assert_eq!(builtins_library(12, 9), "nvrtc-builtins64_129.dll");
             assert_eq!(builtins_library(13, 0), "nvrtc-builtins64_130.dll");
             assert_eq!(builtins_library(13, 5), "nvrtc-builtins64_135.dll");
         } else {
+            assert_eq!(library_name(11), "libnvrtc.so.11.2");
             assert_eq!(library_name(12), "libnvrtc.so.12");
             assert_eq!(library_name(13), "libnvrtc.so.13");
+            assert_eq!(builtins_library(11, 8), "libnvrtc-builtins.so.11.8");
             assert_eq!(builtins_library(12, 9), "libnvrtc-builtins.so.12.9");
             assert_eq!(builtins_library(13, 0), "libnvrtc-builtins.so.13.0");
             assert_eq!(builtins_library(13, 5), "libnvrtc-builtins.so.13.5");

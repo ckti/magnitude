@@ -545,6 +545,9 @@ projection dense for cuda:
     let ZSPLIT = 1 + (SPLIT - 1) * min(1, 512 / M) for single
     let ZSPLIT = GEMM_SPLIT for segmented
     let OPERANDS = min(1, sum(W, operands(W)))
+    let HAS_96K_SHARED = 1 - min(1, 98303 / device.shared_bytes_per_group)
+    let SMALL_STAGES = 1 + 2 * HAS_96K_SHARED
+    let LARGE_STAGES = 1 + HAS_96K_SHARED
     let HALF_SM_SHARED = device.shared_bytes_per_unit / 2
     let ORDERED_ROWS = tiles(W, ORDERED * N)
     let ORDERED_BUCKET = ORDERED_ALL * max(1, 2 * device.units) + (1 - ORDERED_ALL) * max(1, device.units / 2)
@@ -723,13 +726,13 @@ projection dense for cuda:
         reads (INT8, K64, OPERAND)
         threadgroups (PARTED * DENSE16_SAME * ceil_div(sum(W, N), 128) + (1 - PARTED * DENSE16_SAME) * tiles(W, ceil_div(ceil_div(N, 16), 8)), 1, ZSPLIT * G)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (3 * (64 * 144 + max(PACKED_ANY * SERVED * 10240, DENSE16_SINGLE_ANY * 16384)) + PACKED_ANY * SERVED * 2048)
+        shared_bytes (SMALL_STAGES * (64 * 144 + max(PACKED_ANY * SERVED * 10240, DENSE16_SINGLE_ANY * 16384)) + PACKED_ANY * SERVED * 2048)
     launch gemm when ORDERED_ANY == 0 and M > 64 and PLANES == 0:
         params (ROTATE in [2, 1, 4] default least where (ROTATE == 1 and INT8 == 0 and SERVED == 1 and DENSE16_ALL == 1 and device.fp4_mma == 1 and device.units > 64 and device.shared_bytes_per_group >= 98304 and tiles(W, ceil_div(ceil_div(N, 16), 8)) >= 16) or ROTATE == 2, BLOCKS in [1, 2] default greatest where BLOCKS == 1 or (INT8 == 0 and SERVED == 1 and DENSE_ALL == 1 and (DENSE16_ALL == 1 or DENSE16_ANY == 0) and BLOCKS2_LAYOUT <= HALF_SM_SHARED and (DENSE16_ALL == 0 or device.fp4_mma == 0 or device.shared_bytes_per_group < 98304 or device.units <= 64 or tiles(W, ceil_div(ceil_div(N, 16), 8)) < 16)))
         reads (INT8, K64, OPERAND)
         threadgroups (PARTED * DENSE16_SAME * ceil_div(sum(W, N), 128) + (1 - PARTED * DENSE16_SAME) * tiles(W, ceil_div(ceil_div(N, 16), 8)), ceil_div(M, 128 - 64 * (BLOCKS - 1) * (1 - INT8) * (2 - SERVED) * DENSE16_ALL), ZSPLIT * G)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes ((2 - BLOCKS) * max((1 - INT8) * DENSE16_SINGLE_ANY * (1 - min(1, 98303 / device.shared_bytes_per_group)) * 98304, 2 * (128 * 144 + max(PACKED_ANY * SERVED * 10240, DENSE16_SINGLE_ANY * 16384)) + PACKED_ANY * SERVED * 2048) + (BLOCKS - 1) * BLOCKS2_LAYOUT)
+        shared_bytes ((2 - BLOCKS) * max((1 - INT8) * DENSE16_SINGLE_ANY * HAS_96K_SHARED * 98304, LARGE_STAGES * (128 * 144 + max(PACKED_ANY * SERVED * 10240, DENSE16_SINGLE_ANY * 16384)) + PACKED_ANY * SERVED * 2048) + (BLOCKS - 1) * BLOCKS2_LAYOUT)
     launch finalize for single when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 512 and SPLIT > 1 and PLANES == 0:
         reads (SPLIT)
         threadgroups (ceil_div(M * N, 256), 1, G)

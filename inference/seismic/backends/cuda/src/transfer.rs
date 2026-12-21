@@ -69,10 +69,6 @@ impl CopyError {
     }
 }
 
-/// Why a driver before API 11.7 has no transfer queue.
-const PREDATES_STREAM_VALUES: &str =
-    "the CUDA driver predates driver API 11.7 stream memory operations: no transfer signals its completion";
-
 enum WaitDone {
     /// Cleared once `TransferQueue::done` cyclically reaches `value`.
     Batch(u32),
@@ -147,9 +143,6 @@ impl TransferQueue {
     }
 
     fn with_stream(device: &Device, stream: Arc<Stream>) -> Result<Self, ExecutionError> {
-        if !device.context().driver.enqueue.stream_values() {
-            return Err(ExecutionError::SubmissionFailed(PREDATES_STREAM_VALUES.into()));
-        }
         Ok(Self {
             device: device.clone(),
             stream,
@@ -527,13 +520,12 @@ impl TransferQueue {
                         context.driver.check(status, "cuStreamWaitEvent (transfer signal gate wait)")?;
                         enqueued_waits.push(Arc::clone(ev));
                     }
-                    let status = unsafe { issue.write_value_32(self.stream.raw(), device_address, value, 0) }
-                        .ok_or_else(|| crate::driver::DriverError {
-                            operation: "transfer signal gate",
-                            code: 0,
-                            description: PREDATES_STREAM_VALUES.into(),
-                        })?;
-                    context.driver.check(status, "transfer signal gate")?;
+                    context.enqueue_word_op(
+                        self.stream.raw(),
+                        crate::driver::WordOperation::Write,
+                        device_address,
+                        value,
+                    )?;
                     if let Some(ref ev) = done_event {
                         ev.record(&self.stream)?;
                     }
@@ -612,31 +604,48 @@ impl TransferQueue {
         let issue = context.enqueue();
         let driver = &context.driver;
         let stream = self.stream.raw();
-        // The queue's making checked the driver writes stream words.
-        let write = |stream, word, value| {
-            unsafe { issue.write_value_32(stream, word, value, 0) }.ok_or_else(|| crate::driver::DriverError {
-                operation: "transfer signal",
-                code: 0,
-                description: PREDATES_STREAM_VALUES.into(),
-            })
-        };
         for step in steps {
-            let status = match *step {
-                Checked::Upload { bytes: 0, .. } | Checked::Download { bytes: 0, .. } | Checked::Within { bytes: 0, .. } => continue,
-                Checked::Upload { source, destination, bytes } => unsafe { issue.upload_async(destination, source.cast(), bytes, stream) },
-                Checked::Download { source, destination, bytes } => unsafe {
-                    issue.download_async(destination.cast(), source, bytes, stream)
-                },
-                Checked::Within { source, destination, bytes } => unsafe { issue.memcpy_device_async(destination, source, bytes, stream) },
-                // CU_STREAM_WRITE_VALUE_DEFAULT: the write follows the
-                // copies before it.
-                Checked::Signal { word, value } => write(stream, word, value)?,
-            };
-            driver.check(status, "transfer copy")?;
+            match *step {
+                Checked::Upload { bytes: 0, .. }
+                | Checked::Download { bytes: 0, .. }
+                | Checked::Within { bytes: 0, .. } => continue,
+                Checked::Upload {
+                    source,
+                    destination,
+                    bytes,
+                } => {
+                    let status = unsafe { issue.upload_async(destination, source.cast(), bytes, stream) };
+                    driver.check(status, "transfer copy")?;
+                }
+                Checked::Download {
+                    source,
+                    destination,
+                    bytes,
+                } => {
+                    let status = unsafe { issue.download_async(destination.cast(), source, bytes, stream) };
+                    driver.check(status, "transfer copy")?;
+                }
+                Checked::Within {
+                    source,
+                    destination,
+                    bytes,
+                } => {
+                    let status = unsafe { issue.memcpy_device_async(destination, source, bytes, stream) };
+                    driver.check(status, "transfer copy")?;
+                }
+                // CU_STREAM_WRITE_VALUE_DEFAULT: the write follows the copies before it.
+                Checked::Signal { word, value } => {
+                    context.enqueue_word_op(stream, crate::driver::WordOperation::Write, word, value)?;
+                }
+            }
         }
         // CU_STREAM_WRITE_VALUE_DEFAULT: the write follows the copies'.
-        let status = write(stream, self.done.device_address(), value)?;
-        driver.check(status, "transfer completion")
+        context.enqueue_word_op(
+            stream,
+            crate::driver::WordOperation::Write,
+            self.done.device_address(),
+            value,
+        )
     }
 
     /// Whether batch `value` (its low 32 bits, compared cyclically) is

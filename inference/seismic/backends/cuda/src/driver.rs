@@ -175,7 +175,7 @@ type ResultCode = c_int;
 macro_rules! driver {
     (
         $( $field:ident: $ty:ty => $symbol:literal ),* $(,)?;
-        optional { $( $optional:ident: $optional_ty:ty => $optional_symbol:literal ),* $(,)? }
+        optional { $( $optional:ident: $optional_ty:ty => $optional_symbol:literal $(| $fallback_symbol:literal)* ),* $(,)? }
     ) => {
         /// Required symbols fail driver loading. Optional symbols belong to
         /// newer driver API versions; their absence is reported by the one
@@ -211,7 +211,13 @@ macro_rules! driver {
                         $(let $optional: Option<$optional_ty> = library
                             .get::<$optional_ty>(concat!($optional_symbol, "\0").as_bytes())
                             .ok()
-                            .map(|symbol| *symbol);)*
+                            .map(|symbol| *symbol)
+                            $(.or_else(|| {
+                                library
+                                    .get::<$optional_ty>(concat!($fallback_symbol, "\0").as_bytes())
+                                    .ok()
+                                    .map(|symbol| *symbol)
+                            }))*;)*
                         let enqueue = crate::enqueue::Enqueue::load(&library)?;
                         let driver = Self { $($field,)* $($optional,)* enqueue, _library: library };
                         driver.check((driver.init)(0), "initialization").map_err(|e| e.to_string())?;
@@ -294,13 +300,15 @@ driver! {
         // Driver API 10.0+: the OS adapter LUID, supported under WDDM only.
         device_luid: unsafe extern "system" fn(*mut c_char, *mut c_uint, c_int) -> ResultCode
             => "cuDeviceGetLuid",
-        // Driver API 12.0+: explicitly built kernel graphs (direct-native replay).
+        // Driver API 10.0+ (v1) / 12.0+ (v2): explicitly built kernel graphs.
+        // `CUDA_KERNEL_NODE_PARAMS_v1` is an exact prefix of `KernelNodeParams`
+        // (everything before the unused `kernel`/`context` tail fields).
         graph_create: unsafe extern "system" fn(*mut Handle, c_uint) -> ResultCode => "cuGraphCreate",
-        graph_add_kernel_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const KernelNodeParams) -> ResultCode => "cuGraphAddKernelNode_v2",
+        graph_add_kernel_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const KernelNodeParams) -> ResultCode => "cuGraphAddKernelNode_v2" | "cuGraphAddKernelNode",
         graph_instantiate: unsafe extern "system" fn(*mut Handle, Handle, u64) -> ResultCode => "cuGraphInstantiateWithFlags",
         graph_exec_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuGraphExecDestroy",
         graph_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuGraphDestroy",
-        graph_exec_kernel_node_set_params: unsafe extern "system" fn(Handle, Handle, *const KernelNodeParams) -> ResultCode => "cuGraphExecKernelNodeSetParams_v2",
+        graph_exec_kernel_node_set_params: unsafe extern "system" fn(Handle, Handle, *const KernelNodeParams) -> ResultCode => "cuGraphExecKernelNodeSetParams_v2" | "cuGraphExecKernelNodeSetParams",
         // Driver API 10.0+: a node that performs a host/device memcpy, and its
         // parameters updated on an executable graph.
         graph_add_memcpy_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const Memcpy3DParams, Handle) -> ResultCode => "cuGraphAddMemcpyNode",
@@ -433,6 +441,28 @@ impl Driver {
         }
         Ok(Some(value))
     }
+
+    /// Whether the loaded driver exposes every graph entry point required by
+    /// native `DirectGraph` replay (`cuGraphCreate`,
+    /// `cuGraphAddKernelNode[_v2]`, `cuGraphInstantiateWithFlags`,
+    /// `cuGraphDestroy`, `cuGraphExecDestroy`,
+    /// `cuGraphExecKernelNodeSetParams[_v2]`, `cuGraphNodeSetEnabled`,
+    /// `cuGraphUpload`, `cuGraphLaunch`).
+    ///
+    /// Legacy CUDA 11.4 drivers (such as Driver 470 for Kepler `sm_37`) lack
+    /// `cuGraphNodeSetEnabled` (added in CUDA 11.6) and fall back to
+    /// stream-ordered replay inside `DirectGraph`.
+    pub(crate) fn supports_native_graphs(&self) -> bool {
+        self.graph_create.is_some()
+            && self.graph_add_kernel_node.is_some()
+            && self.graph_instantiate.is_some()
+            && self.graph_destroy.is_some()
+            && self.graph_exec_destroy.is_some()
+            && self.graph_exec_kernel_node_set_params.is_some()
+            && self.graph_node_set_enabled.is_some()
+            && self.graph_upload.is_some()
+            && self.enqueue.has_graph_launch()
+    }
 }
 
 /// One failed driver call.
@@ -492,6 +522,19 @@ struct SmallTransferStaging {
 // freed in `ContextInner::before_drop` after `context.transfer` is destroyed.
 unsafe impl Send for SmallTransferStaging {}
 
+/// Lazy 1-thread PTX kernel fallback for 32-bit host-word waits/writes on
+/// drivers without CUDA 11.7 `cuStreamWaitValue32_v2` / `cuStreamWriteValue32_v2`
+/// (e.g. Driver 470 / CUDA 11.4 with `NVreg_EnableStreamMemOPs=0`).
+struct WordOpsHandles {
+    module: Handle,
+    wait_geq: Handle,
+    wait_eq: Handle,
+    write: Handle,
+}
+
+unsafe impl Send for WordOpsHandles {}
+unsafe impl Sync for WordOpsHandles {}
+
 pub(crate) struct ContextInner {
     pub driver: Arc<Driver>,
     raw: Handle,
@@ -546,6 +589,9 @@ pub(crate) struct ContextInner {
     /// `NON_LOCAL` usage to guard against counter lag when sizing WDDM host
     /// tier headroom.
     registered_host_bytes: std::sync::atomic::AtomicU64,
+    /// Lazy 1-thread PTX fallback module for `enqueue_word_op` on drivers
+    /// lacking CUDA 11.7 stream memory operations.
+    word_ops_fallback: OnceLock<Result<WordOpsHandles, DriverError>>,
 }
 
 /// The retained primary context of one device ordinal.
@@ -596,6 +642,7 @@ impl Context {
             stack_charges: std::sync::Mutex::new((0, Vec::new())),
             graph_charge: std::sync::Mutex::new((0, None)),
             registered_host_bytes: std::sync::atomic::AtomicU64::new(0),
+            word_ops_fallback: OnceLock::new(),
         }));
         context.transfer = {
             let _current = context.enter()?;
@@ -640,6 +687,13 @@ impl Context {
             stream
         };
         context.raise_stack(RESERVED_STACK_BYTES)?;
+        if !context.enqueue().stream_values() {
+            // Pre-load the 1-thread word-op fallback module while the context is
+            // idle; loading a module (`cuModuleLoadDataEx`) synchronizes the
+            // context and would deadlock if deferred until after a host-gated
+            // spin-wait kernel is already queued on a stream.
+            let _ = context.word_ops_handles()?;
+        }
         Ok(Arc::new(context))
     }
 
@@ -976,6 +1030,169 @@ impl Context {
             memory.freed(bytes);
         }
     }
+
+    /// Enqueue a 32-bit word wait/write on `stream`: uses native CUDA 11.7+
+    /// `cuStreamWaitValue32_v2` / `cuStreamWriteValue32_v2` when available,
+    /// and falls back to a tiny 1-thread PTX kernel on legacy drivers (e.g.
+    /// Driver 470 / CUDA 11.4 where stream mem ops are absent or disabled).
+    pub(crate) fn enqueue_word_op(
+        &self,
+        stream: Handle,
+        operation: WordOperation,
+        address: u64,
+        value: u32,
+    ) -> Result<(), DriverError> {
+        let _current = self.enter()?;
+        if self.enqueue().stream_values() {
+            let status = match operation {
+                WordOperation::Wait | WordOperation::WaitEq => unsafe {
+                    self.enqueue()
+                        .wait_value_32(stream, address, value, operation.flags())
+                },
+                WordOperation::Write => unsafe {
+                    self.enqueue()
+                        .write_value_32(stream, address, value, operation.flags())
+                },
+            };
+            if let Some(code) = status {
+                return self.driver.check(code, "stream memory operation");
+            }
+        }
+        let handles = self.word_ops_handles()?;
+        let function = match operation {
+            WordOperation::Wait => handles.wait_geq,
+            WordOperation::WaitEq => handles.wait_eq,
+            WordOperation::Write => handles.write,
+        };
+        let mut addr = address;
+        let mut val = value;
+        let mut params: [*mut c_void; 2] = [
+            (&mut addr as *mut u64).cast(),
+            (&mut val as *mut u32).cast(),
+        ];
+        let status = unsafe {
+            self.enqueue().launch(
+                false,
+                function,
+                [1, 1, 1],
+                [1, 1, 1],
+                0,
+                stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        self.driver.check(status, "stream word op fallback kernel")
+    }
+
+    fn word_ops_handles(&self) -> Result<&WordOpsHandles, DriverError> {
+        self.word_ops_fallback
+            .get_or_init(|| {
+                let major = self.driver.attribute(75, self.ordinal)?;
+                let minor = self.driver.attribute(76, self.ordinal)?;
+                let arch = (major * 10 + minor).max(37);
+                let ptx = format!(
+                    ".version 7.1\n\
+                     .target sm_{arch}\n\
+                     .address_size 64\n\
+                     .visible .entry seismic_word_wait_geq(.param .u64 p_addr, .param .u32 p_val) {{\n\
+                     \t.reg .u64 %rd0;\n\
+                     \t.reg .u32 %r0, %r1, %r2;\n\
+                     \t.reg .pred %p0;\n\
+                     \tld.param.u64 %rd0, [p_addr];\n\
+                     \tld.param.u32 %r1, [p_val];\n\
+                     L_GEQ:\n\
+                     \tld.volatile.global.u32 %r0, [%rd0];\n\
+                     \tsub.s32 %r2, %r0, %r1;\n\
+                     \tsetp.lt.s32 %p0, %r2, 0;\n\
+                     \t@%p0 bra L_GEQ;\n\
+                     \tmembar.sys;\n\
+                     \tret;\n\
+                     }}\n\
+                     .visible .entry seismic_word_wait_eq(.param .u64 p_addr, .param .u32 p_val) {{\n\
+                     \t.reg .u64 %rd0;\n\
+                     \t.reg .u32 %r0, %r1;\n\
+                     \t.reg .pred %p0;\n\
+                     \tld.param.u64 %rd0, [p_addr];\n\
+                     \tld.param.u32 %r1, [p_val];\n\
+                     L_EQ:\n\
+                     \tld.volatile.global.u32 %r0, [%rd0];\n\
+                     \tsetp.ne.u32 %p0, %r0, %r1;\n\
+                     \t@%p0 bra L_EQ;\n\
+                     \tmembar.sys;\n\
+                     \tret;\n\
+                     }}\n\
+                     .visible .entry seismic_word_write(.param .u64 p_addr, .param .u32 p_val) {{\n\
+                     \t.reg .u64 %rd0;\n\
+                     \t.reg .u32 %r0;\n\
+                     \tld.param.u64 %rd0, [p_addr];\n\
+                     \tld.param.u32 %r0, [p_val];\n\
+                     \tmembar.sys;\n\
+                     \tst.volatile.global.u32 [%rd0], %r0;\n\
+                     \tret;\n\
+                     }}\n\0"
+                );
+                let _current = self.enter()?;
+                let mut module = std::ptr::null_mut();
+                unsafe {
+                    self.driver.check(
+                        (self.driver.module_load)(
+                            &mut module,
+                            ptx.as_ptr().cast(),
+                            0,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        ),
+                        "word-op fallback module load",
+                    )?;
+                }
+                let lookup = |name: &[u8]| -> Result<Handle, DriverError> {
+                    let mut func = std::ptr::null_mut();
+                    unsafe {
+                        self.driver.check(
+                            (self.driver.module_function)(&mut func, module, name.as_ptr().cast()),
+                            "word-op fallback function lookup",
+                        )?;
+                    }
+                    Ok(func)
+                };
+                let wait_geq = match lookup(b"seismic_word_wait_geq\0") {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe {
+                            (self.driver.module_unload)(module);
+                        }
+                        return Err(e);
+                    }
+                };
+                let wait_eq = match lookup(b"seismic_word_wait_eq\0") {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe {
+                            (self.driver.module_unload)(module);
+                        }
+                        return Err(e);
+                    }
+                };
+                let write = match lookup(b"seismic_word_write\0") {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe {
+                            (self.driver.module_unload)(module);
+                        }
+                        return Err(e);
+                    }
+                };
+                Ok(WordOpsHandles {
+                    module,
+                    wait_geq,
+                    wait_eq,
+                    write,
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
 }
 
 impl ContextInner {
@@ -1021,8 +1238,22 @@ impl DropInChange for ContextInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if !self.transfer.is_null() || !blocking_events.is_empty() || small_transfer_staging.is_some() {
+        let word_ops_module = self
+            .word_ops_fallback
+            .get()
+            .and_then(|res| res.as_ref().ok())
+            .map(|handles| handles.module);
+        if !self.transfer.is_null()
+            || !blocking_events.is_empty()
+            || small_transfer_staging.is_some()
+            || word_ops_module.is_some()
+        {
             if let Ok(_current) = self.enter() {
+                if let Some(module) = word_ops_module {
+                    unsafe {
+                        (self.driver.module_unload)(module);
+                    }
+                }
                 for event in blocking_events {
                     if !event.is_null() {
                         unsafe {
@@ -3906,12 +4137,14 @@ mod tests {
         let driver = context.driver.clone();
         let ordinal = context.ordinal();
         let architecture = driver.attribute(75, ordinal).unwrap() as u32 * 10 + driver.attribute(76, ordinal).unwrap() as u32;
-        // A frame of its own, within the reserved stack.
+        // A frame of its own, within the reserved stack. Passing `frame` to a
+        // `__noinline__` callee keeps NVRTC 11.8 from scalar-replacing it.
         let words = RESERVED_STACK_BYTES / 8;
         let source = format!(
-            "extern \"C\" __global__ void framed(int* out, int seed) {{ volatile int frame[{words}]; \
+            "__device__ __noinline__ int read_frame(volatile int* frame, int idx) {{ return frame[idx]; }}\n\
+             extern \"C\" __global__ void framed(int* out, int seed) {{ volatile int frame[{words}]; \
              for (int i = 0; i < {words}; i++) frame[i] = i * seed; \
-             out[threadIdx.x] = frame[(seed + threadIdx.x) % {words}]; }}"
+             out[threadIdx.x] = read_frame(frame, (seed + threadIdx.x) % {words}); }}"
         );
         let Ok(cubin) = crate::nvrtc::compile_cubin_named(&source, "framed.cu", architecture, &[]) else {
             return;
@@ -3943,9 +4176,10 @@ mod tests {
             driver.attribute(75, ordinal).unwrap() as u32 * 10 + driver.attribute(76, ordinal).unwrap() as u32;
         let words = RESERVED_STACK_BYTES / 2;
         let source = format!(
-            "extern \"C\" __global__ void deep(int* out, int seed) {{ volatile int frame[{words}]; \
+            "__device__ __noinline__ int read_frame(volatile int* frame, int idx) {{ return frame[idx]; }}\n\
+             extern \"C\" __global__ void deep(int* out, int seed) {{ volatile int frame[{words}]; \
              for (int i = 0; i < {words}; i++) frame[i] = i * seed; \
-             out[threadIdx.x] = frame[(seed + threadIdx.x) % {words}]; }}"
+             out[threadIdx.x] = read_frame(frame, (seed + threadIdx.x) % {words}); }}"
         );
         let Ok(cubin) = crate::nvrtc::compile_cubin_named(&source, "deep.cu", architecture, &[]) else {
             return;

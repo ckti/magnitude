@@ -1823,10 +1823,7 @@ impl<'a> Emitter<'a> {
             }
             (DType::F16 | DType::BF16, RepackValue::Float(value)) => {
                 let bits = self.h16();
-                self.line(format!(
-                    "cvt.rn{}.f32 {bits}, {value};",
-                    dtype_suffix(dtype)
-                ));
+                self.emit_f32_to_narrow(&bits, &value, dtype);
                 self.line(format!("st.global.u16 [{plane_base}+{offset}], {bits};"));
             }
             (DType::I32 | DType::U32, RepackValue::Integer(value)) => {
@@ -3351,10 +3348,7 @@ impl<'a> Emitter<'a> {
                 let raw = self.h16();
                 self.line(format!("mov.u16 {raw}, 0;"));
                 self.line(format!("@{valid} ld.global.u16 {raw}, [{address}];"));
-                self.line(format!(
-                    "@{valid} cvt.f32{} {value}, {raw};",
-                    dtype_suffix(dtype)
-                ));
+                self.emit_narrow_to_f32(&value, &raw, dtype, Some(&valid));
             }
             _ => panic!("matrix accumulator is not floating point"),
         }
@@ -3382,11 +3376,7 @@ impl<'a> Emitter<'a> {
             DType::F32 => self.line(format!("@{valid} st.global.f32 [{address}], {value};")),
             DType::F16 | DType::BF16 => {
                 let raw = self.h16();
-                self.line(format!(
-                    "cvt.rn{}{}.f32 {raw}, {value};",
-                    dtype_suffix(dtype),
-                    ""
-                ));
+                self.emit_f32_to_narrow(&raw, value, dtype);
                 self.line(format!("@{valid} st.global.u16 [{address}], {raw};"));
             }
             _ => panic!("matrix destination is not floating point"),
@@ -3540,13 +3530,83 @@ impl<'a> Emitter<'a> {
             )),
         }
     }
+    /// Convert a 16-bit floating value (`F16` or `BF16`) in `src_h16` to `F32`
+    /// in `dst_f32` (optionally predicated by `pred`). Emits `cvt.f32.bf16` on
+    /// `sm_80+` and exact bit-shift widening on pre-`sm_80` targets.
+    fn emit_narrow_to_f32(
+        &mut self,
+        dst_f32: &str,
+        src_h16: &str,
+        dtype: DType,
+        pred: Option<&str>,
+    ) {
+        if dtype == DType::BF16 && self.specs.ptx.architecture < 80 {
+            let wide = self.t32();
+            let shifted = self.t32();
+            if let Some(p) = pred {
+                self.line(format!("@{p} cvt.u32.u16 {wide}, {src_h16};"));
+                self.line(format!("@{p} shl.b32 {shifted}, {wide}, 16;"));
+                self.line(format!("@{p} mov.b32 {dst_f32}, {shifted};"));
+            } else {
+                self.line(format!("cvt.u32.u16 {wide}, {src_h16};"));
+                self.line(format!("shl.b32 {shifted}, {wide}, 16;"));
+                self.line(format!("mov.b32 {dst_f32}, {shifted};"));
+            }
+        } else if let Some(p) = pred {
+            self.line(format!(
+                "@{p} cvt.f32{} {dst_f32}, {src_h16};",
+                dtype_suffix(dtype)
+            ));
+        } else {
+            self.line(format!(
+                "cvt.f32{} {dst_f32}, {src_h16};",
+                dtype_suffix(dtype)
+            ));
+        }
+    }
+
+    /// Convert an `F32` in `src_f32` to 16-bit (`F16` or `BF16`, round-to-nearest-even)
+    /// in `dst_h16`. Emits `cvt.rn.bf16.f32` on `sm_80+` and exact IEEE RNE bit
+    /// rounding on pre-`sm_80` targets.
+    fn emit_f32_to_narrow(&mut self, dst_h16: &str, src_f32: &str, dtype: DType) {
+        if dtype == DType::BF16 && self.specs.ptx.architecture < 80 {
+            let bits = self.t32();
+            let abs = self.t32();
+            let is_nan = self.pred();
+            let lsb = self.t32();
+            let bias = self.t32();
+            let rounded = self.t32();
+            let nan_val = self.t32();
+            let chosen = self.t32();
+            self.line(format!("mov.b32 {bits}, {src_f32};"));
+            self.line(format!("and.b32 {abs}, {bits}, 0x7fffffff;"));
+            self.line(format!("setp.gt.u32 {is_nan}, {abs}, 0x7f800000;"));
+            self.line(format!("shr.u32 {lsb}, {bits}, 16;"));
+            self.line(format!("and.b32 {lsb}, {lsb}, 1;"));
+            self.line(format!("add.u32 {bias}, {lsb}, 0x7fff;"));
+            self.line(format!("add.u32 {rounded}, {bits}, {bias};"));
+            self.line(format!("shr.u32 {rounded}, {rounded}, 16;"));
+            self.line(format!("shr.u32 {nan_val}, {bits}, 16;"));
+            self.line(format!("or.b32 {nan_val}, {nan_val}, 0x0040;"));
+            self.line(format!(
+                "selp.u32 {chosen}, {nan_val}, {rounded}, {is_nan};"
+            ));
+            self.line(format!("cvt.u16.u32 {dst_h16}, {chosen};"));
+        } else {
+            self.line(format!(
+                "cvt.rn{}.f32 {dst_h16}, {src_f32};",
+                dtype_suffix(dtype)
+            ));
+        }
+    }
+
     /// Decode a semantic payload only at a physical arithmetic boundary.
     fn numeric_operand(&mut self, dtype: DType, value: &str) -> String {
         if matches!(dtype, DType::F16 | DType::BF16) {
             let bits = self.h16();
             let result = self.f32();
             self.line(format!("cvt.u16.u32 {bits}, {value};"));
-            self.line(format!("cvt.f32{} {result}, {bits};", dtype_suffix(dtype)));
+            self.emit_narrow_to_f32(&result, &bits, dtype, None);
             result
         } else {
             value.to_owned()
@@ -3562,10 +3622,7 @@ impl<'a> Emitter<'a> {
     fn publish_numeric(&mut self, dtype: DType, out: &str, value: &str) {
         if matches!(dtype, DType::F16 | DType::BF16) {
             let bits = self.h16();
-            self.line(format!(
-                "cvt.rn{}.f32 {bits}, {value};",
-                dtype_suffix(dtype)
-            ));
+            self.emit_f32_to_narrow(&bits, value, dtype);
             self.line(format!("cvt.u32.u16 {out}, {bits};"));
         } else if out != value {
             self.line(format!("mov{} {out}, {value};", scalar_suffix(dtype)));

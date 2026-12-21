@@ -122,6 +122,7 @@ struct OpBF16 {
     __device__ static __forceinline__ u32 pack(float low, float high) { return seismic_pack_bf16x2(low, high); }
     // Two codes (bits 0..7 and 16..23, each < 128) minus `OFFSET`.
     template <u32 OFFSET> __device__ static __forceinline__ u32 codes(u32 pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const u32 biased = pair | 0x43004300u;     // 128 + code
         constexpr u32 negative = 0xC300u + OFFSET; // -(128 + OFFSET), OFFSET < 128
         u32 value;
@@ -129,6 +130,11 @@ struct OpBF16 {
             : "=r"(value)
             : "r"(biased), "r"(0x3F803F80u), "r"(negative | (negative << 16)));
         return value;
+#else
+        const float lo = (float)(int)(pair & 0xFFu) - (float)(int)OFFSET;
+        const float hi = (float)(int)((pair >> 16) & 0xFFu) - (float)(int)OFFSET;
+        return seismic_pack_bf16x2(lo, hi);
+#endif
     }
     // Signed bytes `i` of `slots_low` and `slots_high`. A byte b is
     // (b & 127) - 128 (b >> 7): each half is 128 + (b & 127), exact in the
@@ -136,11 +142,17 @@ struct OpBF16 {
     // in their low bit, which is b's sign bit where the byte sits.
     __device__ static __forceinline__ u32 bytes(u32 slots_low, u32 slots_high, int i) {
         const u32 pair = detail::prmt(slots_low, slots_high, (u32)i | ((u32)(4 + i) << 8));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const u32 biased = (pair & 0x007F007Fu) | 0x43004300u;   // 128 + (b & 127)
         const u32 negative = (pair & 0x00800080u) | 0xC300C300u; // -128, or -256 where b < 0
         u32 value;
         asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3F803F80u), "r"(negative));
         return value;
+#else
+        const float lo = (float)(int)(signed char)(pair & 0xFFu);
+        const float hi = (float)(int)(signed char)((pair >> 16) & 0xFFu);
+        return seismic_pack_bf16x2(lo, hi);
+#endif
     }
     __device__ static __forceinline__ void mma(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
         seismic_mma_m16n8k16_bf16(c, a, b);
@@ -153,15 +165,22 @@ struct OpBF16 {
     static constexpr u32 BIAS_POWER = 0x7F00u;
     // pair * factor (both halves; exact for powers of two), +0 for -0.
     __device__ static __forceinline__ u32 scale(u32 pair, u32 factor) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         u32 value;
         asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(pair), "r"(factor), "r"(0u));
         return value;
+#else
+        const float2 p = seismic_unpack_bf16x2(pair);
+        const float2 f = seismic_unpack_bf16x2(factor);
+        return seismic_pack_bf16x2(seismic_fma_rn(p.x, f.x, 0.0f), seismic_fma_rn(p.y, f.y, 0.0f));
+#endif
     }
 };
 
 struct OpF16 {
     __device__ static __forceinline__ u32 pack(float low, float high) { return seismic_pack_f16x2(low, high); }
     template <u32 OFFSET> __device__ static __forceinline__ u32 codes(u32 pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
         const u32 biased = pair | 0x64006400u;     // 1024 + code
         constexpr u32 negative = 0xE400u + OFFSET; // -(1024 + OFFSET), OFFSET < 1024
         u32 value;
@@ -169,8 +188,14 @@ struct OpF16 {
             : "=r"(value)
             : "r"(biased), "r"(0x3C003C00u), "r"(negative | (negative << 16)));
         return value;
+#else
+        const float lo = (float)(int)(pair & 0x3FFu) - (float)(int)OFFSET;
+        const float hi = (float)(int)((pair >> 16) & 0x3FFu) - (float)(int)OFFSET;
+        return seismic_pack_f16x2(lo, hi);
+#endif
     }
     __device__ static __forceinline__ u32 bytes(u32 slots_low, u32 slots_high, int i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
         // 1024 + (code + 128) in each half, then subtract 1152.
         const u32 pair =
             detail::prmt(slots_low ^ 0x80808080u, slots_high ^ 0x80808080u, (u32)i | ((u32)(4 + i) << 4));
@@ -178,6 +203,12 @@ struct OpF16 {
         u32 value;
         asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3C003C00u), "r"(0xE480E480u));
         return value;
+#else
+        const u32 pair = detail::prmt(slots_low, slots_high, (u32)i | ((u32)(4 + i) << 8));
+        const float lo = (float)(int)(signed char)(pair & 0xFFu);
+        const float hi = (float)(int)(signed char)((pair >> 16) & 0xFFu);
+        return seismic_pack_f16x2(lo, hi);
+#endif
     }
     __device__ static __forceinline__ void mma(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
         seismic_mma_m16n8k16_f16(c, a, b);
@@ -187,9 +218,15 @@ struct OpF16 {
     static constexpr int MANTISSA = 10;
     static constexpr u32 BIAS_POWER = 0x7800u;
     __device__ static __forceinline__ u32 scale(u32 pair, u32 factor) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
         u32 value;
         asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(pair), "r"(factor), "r"(0u));
         return value;
+#else
+        const float2 p = seismic_unpack_f16x2(pair);
+        const float2 f = seismic_unpack_f16x2(factor);
+        return seismic_pack_f16x2(seismic_fma_rn(p.x, f.x, 0.0f), seismic_fma_rn(p.y, f.y, 0.0f));
+#endif
     }
 };
 
@@ -829,8 +866,14 @@ struct UE4M3Scale {
         for (int h = 0; h < 2; ++h) {
             const u32 placed = prmt(fields, 0u, h == 0 ? 0x4140u : 0x4342u) << 7;
             u32 pair = placed | ((placed + 0x00800080u) & 0x40004000u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
             asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
             const float2 values = seismic_unpack_f16x2(pair);
+#else
+            const float2 raw = seismic_unpack_f16x2(pair);
+            const float factor = seismic_f16_to_f32((u16)FACTOR);
+            const float2 values = make_float2(seismic_mul_rn(raw.x, factor), seismic_mul_rn(raw.y, factor));
+#endif
             scale[2 * h] = values.x;
             scale[2 * h + 1] = values.y;
         }
@@ -856,8 +899,14 @@ struct UE4M3Scale {
             constexpr u32 FACTOR = (u32)(23 + N) << 10; // 2^(8 + N) in f16
             const u32 placed = prmt(fields, 0u, 0x4140u) << 7;
             u32 pair = placed | ((placed + 0x00800080u) & 0x40004000u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
             asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
             return pair;
+#else
+            const float2 raw = seismic_unpack_f16x2(pair);
+            const float factor = seismic_f16_to_f32((u16)FACTOR);
+            return seismic_pack_f16x2(seismic_mul_rn(raw.x, factor), seismic_mul_rn(raw.y, factor));
+#endif
 #endif
         } else {
             static_assert(Same<O, OpBF16>::value, "direct operand scale decoding targets OpBF16 or OpF16");
