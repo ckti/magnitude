@@ -66,33 +66,58 @@ __device__ __forceinline__ void streaming_store_relaxed(int *word, int value) {
 
 // An acquire load of a host-shared word at system scope.
 __device__ __forceinline__ int streaming_load_acquire(const int *word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     int value;
     asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(value) : "l"(word) : "memory");
     return value;
+#else
+    int value = *reinterpret_cast<const volatile int *>(word);
+    __threadfence_system();
+    return value;
+#endif
 }
 
 // One 64-bit access of the u64 at an even word, at system scope: a relaxed
 // load, an acquire load, and a release store.
 __device__ __forceinline__ unsigned long long streaming_load_u64(const int *word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     unsigned long long value;
     asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(value) : "l"(word));
     return value;
+#else
+    return *reinterpret_cast<const volatile unsigned long long *>(word);
+#endif
 }
 
 __device__ __forceinline__ unsigned long long streaming_load_u64_acquire(const int *word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     unsigned long long value;
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(value) : "l"(word) : "memory");
     return value;
+#else
+    unsigned long long value = *reinterpret_cast<const volatile unsigned long long *>(word);
+    __threadfence_system();
+    return value;
+#endif
 }
 
 __device__ __forceinline__ void streaming_store_u64_release(int *word, unsigned long long value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.release.sys.global.u64 [%0], %1;" : : "l"(word), "l"(value) : "memory");
+#else
+    __threadfence_system();
+    *reinterpret_cast<volatile unsigned long long *>(word) = value;
+#endif
 }
 
 // Acquire fence at system scope: orders prior relaxed system loads before
 // subsequent accesses without draining unrelated posted stores.
 __device__ __forceinline__ void streaming_acquire_fence() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("fence.acq_rel.sys;" ::: "memory");
+#else
+    __threadfence_system();
+#endif
 }
 
 __device__ __forceinline__ int streaming_device_load(const int *word) {
@@ -104,13 +129,21 @@ __device__ __forceinline__ void streaming_device_store(int *word, int value) {
 }
 
 __device__ __forceinline__ int streaming_atomic_load(const int *word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     int value;
     asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(value) : "l"(word) : "memory");
     return value;
+#else
+    return *reinterpret_cast<const volatile int *>(word);
+#endif
 }
 
 __device__ __forceinline__ void streaming_atomic_store(int *word, int value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" : : "l"(word), "r"(value) : "memory");
+#else
+    *reinterpret_cast<volatile int *>(word) = value;
+#endif
 }
 
 __device__ __forceinline__ int streaming_atomic_add(int *word, int value) {
@@ -259,8 +292,13 @@ __device__ __forceinline__ void copy_site_rows(const typename A::storage *norm, 
             const float v2 = A::load(__ldcg(src + 2));
             const float v3 = A::load(__ldcg(src + 3));
             float *dst = site_base + m * site_stride1 + n4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};"
                          :: "l"(dst), "f"(v0), "f"(v1), "f"(v2), "f"(v3) : "memory");
+#else
+            asm volatile("st.volatile.global.v4.f32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(dst), "f"(v0), "f"(v1), "f"(v2), "f"(v3) : "memory");
+#endif
         }
     } else {
         const unsigned long long count = M * H;

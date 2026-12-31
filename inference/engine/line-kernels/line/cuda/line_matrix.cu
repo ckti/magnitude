@@ -19,13 +19,12 @@ extern "C" __global__ void line_matrix(SEISMIC_KERNEL_PARAMS) {
 #pragma unroll
     for (unsigned k = 0; k < UNROLL; ++k)
         d[k][0] = d[k][1] = d[k][2] = d[k][3] = (float)k;
+    const unsigned a_frag[4] = {pair, pair, pair, pair};
+    const unsigned b_frag[2] = {pair, pair};
     for (unsigned step = 0; step < MMAS / UNROLL; ++step) {
 #pragma unroll
         for (unsigned k = 0; k < UNROLL; ++k)
-            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                "{%0,%1,%2,%3};"
-                : "+f"(d[k][0]), "+f"(d[k][1]), "+f"(d[k][2]), "+f"(d[k][3])
-                : "r"(pair), "r"(pair), "r"(pair), "r"(pair), "r"(pair), "r"(pair));
+            seismic_mma_m16n8k16_bf16(d[k], a_frag, b_frag);
     }
     float total = 0.0f;
 #pragma unroll

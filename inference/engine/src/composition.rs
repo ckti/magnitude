@@ -11,7 +11,7 @@ use crate::preview::now;
 use crate::worker::{
     connect_worker, load_prepared,
     measure::{InProcessJobs, JobsStopped},
-    prepare, protocol::LoadProgress, run_priced, run_worker, start_worker_process,
+    prepare, protocol::LoadProgress, run_priced, start_worker_process,
     transport::channel_pair, EngineClient, Preparation, PricedError,
     PricedFailure, WorkerConnection,
 };

@@ -202,12 +202,22 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
                 const u64 gate_addr =
                     streaming_load_u64(ready + SEISMIC_CONST_READY_RING_GATE_ADDR * SEISMIC_READY_SLOT_STRIDE_0);
                 if (gate_addr != 0ull) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(gate_addr), "r"(g32) : "memory");
+#else
+                    __threadfence_system();
+                    *reinterpret_cast<volatile unsigned int *>(gate_addr) = g32;
+#endif
                 }
                 const u64 file_gate_addr =
                     streaming_load_u64(ready + SEISMIC_CONST_READY_RING_FILE_GATE_ADDR * SEISMIC_READY_SLOT_STRIDE_0);
                 if (file_gate_addr != 0ull) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(file_gate_addr), "r"(g32) : "memory");
+#else
+                    __threadfence_system();
+                    *reinterpret_cast<volatile unsigned int *>(file_gate_addr) = g32;
+#endif
                 }
             } else {
                 const u64 q = streaming_step(step, SEISMIC_STEP_STRIDE_0);

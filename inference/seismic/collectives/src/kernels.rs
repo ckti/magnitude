@@ -90,7 +90,15 @@ pub struct CollectiveKernels {
 impl CollectiveKernels {
     /// Load and JIT-compile the collective PTX module on `ctx`.
     pub fn load(ctx: &PeerContext) -> Result<Self, seismic_cuda::peer::DriverError> {
-        let module = ctx.load_ptx(COLLECTIVE_PTX)?;
+        let (major, minor) = ctx.compute_capability()?;
+        let arch = major * 10 + minor;
+        let driver_ver = ctx.driver_version()?;
+        let module = if arch >= 80 && driver_ver >= 11_050 {
+            ctx.load_ptx(COLLECTIVE_PTX)?
+        } else {
+            let lowered = lower_collective_ptx(COLLECTIVE_PTX, arch.min(80));
+            ctx.load_ptx(&lowered)?
+        };
         Ok(Self {
             copy_v4_u32: module.function("seismic_copy_v4_u32")?,
             copy_u16: module.function("seismic_copy_u16")?,
@@ -200,6 +208,72 @@ impl CollectiveKernels {
             ReduceKernelKind::ReduceModeF32FromBf16N => self.reduce_mode_f32_from_bf16_n,
         }
     }
+}
+
+/// Lower `COLLECTIVE_PTX` (PTX 7.5 / `sm_80`) to PTX 7.1 for pre-`sm_80`
+/// targets or drivers predating CUDA 11.5 (e.g. Kepler `sm_37` on Driver 470 /
+/// CUDA 11.4): replaces `cvt.rn.bf16.f32` with an exact IEEE-RNE PTX helper
+/// function, lowers Volta+ `.acquire`/`.release`/`fence.sc.sys` memory ops to
+/// `volatile` + `membar.sys`, and strips `nanosleep`.
+fn lower_collective_ptx(source: &str, target_arch: u32) -> String {
+    const BF16_HELPER: &str = "\n\
+.func (.reg .b16 %bf_out) seismic_f32_to_bf16_sw(.reg .f32 %bf_in) {\n\
+    .reg .u32 %bf_r<8>;\n\
+    .reg .pred %bf_p0;\n\
+    mov.b32 %bf_r0, %bf_in;\n\
+    and.b32 %bf_r1, %bf_r0, 0x7fffffff;\n\
+    setp.gt.u32 %bf_p0, %bf_r1, 0x7f800000;\n\
+    shr.u32 %bf_r2, %bf_r0, 16;\n\
+    and.b32 %bf_r3, %bf_r2, 1;\n\
+    add.u32 %bf_r4, %bf_r3, 0x7fff;\n\
+    add.u32 %bf_r5, %bf_r0, %bf_r4;\n\
+    shr.u32 %bf_r5, %bf_r5, 16;\n\
+    or.b32 %bf_r6, %bf_r2, 0x0040;\n\
+    selp.u32 %bf_r7, %bf_r6, %bf_r5, %bf_p0;\n\
+    cvt.u16.u32 %bf_out, %bf_r7;\n\
+    ret;\n\
+}\n";
+
+    let mut out = String::with_capacity(source.len() + BF16_HELPER.len() + 2048);
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed == ".version 7.5" {
+            out.push_str(".version 7.1\n");
+        } else if trimmed == ".target sm_80" {
+            out.push_str(&format!(".target sm_{target_arch}\n"));
+        } else if trimmed == ".address_size 64" {
+            out.push_str(".address_size 64\n");
+            out.push_str(BF16_HELPER);
+        } else if trimmed.starts_with("nanosleep.") {
+            // Volta+ instruction; omit on pre-Volta targets.
+        } else if trimmed == "fence.sc.sys;" {
+            out.push_str("    membar.sys;\n");
+        } else if let Some(rest) = trimmed.strip_prefix("ld.acquire.sys.global.u32 ") {
+            out.push_str("    ld.volatile.global.u32 ");
+            out.push_str(rest);
+            out.push_str("\n    membar.sys;\n");
+        } else if let Some(rest) = trimmed.strip_prefix("st.release.sys.global.u32 ") {
+            out.push_str("    membar.sys;\n    st.volatile.global.u32 ");
+            out.push_str(rest);
+            out.push('\n');
+        } else if let Some(idx) = trimmed.find("cvt.rn.bf16.f32 ") {
+            let prefix = &trimmed[..idx];
+            let args = trimmed[idx + "cvt.rn.bf16.f32 ".len()..].trim_end_matches(';');
+            let mut parts = args.split(',').map(str::trim);
+            if let (Some(dst), Some(src)) = (parts.next(), parts.next()) {
+                out.push_str("    ");
+                out.push_str(prefix);
+                out.push_str(&format!("call ({dst}), seismic_f32_to_bf16_sw, ({src});\n"));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// PTX 7.5 (`sm_80` baseline) source for collective copy and deterministic

@@ -53,17 +53,25 @@ pub const DIRECTORY_SETTING: &str = "SEISMIC_NVRTC_DIRECTORY";
 
 /// The NVRTC major versions accepted when [`DIRECTORY_SETTING`] overrides the
 /// installation's runtime directory. [`BUNDLED_MAJOR`] is tried first so a
-/// directory carrying both majors keeps the bundled ABI.
+/// directory carrying multiple majors keeps the bundled ABI; CUDA 11 is
+/// included for legacy GPUs (e.g. Kepler `sm_37` under CUDA 11.8).
 const OVERRIDE_MAJORS: &[u32] = match BUNDLED_MAJOR {
-    12 => &[12, 13],
+    12 => &[12, 13, 11],
     13 => &[13],
     _ => unreachable!(),
 };
 
 /// The NVRTC shared library file name for CUDA `major`.
+/// CUDA 11.2–11.8 share SONAME `libnvrtc.so.11.2` (`nvrtc64_112_0.dll` on Windows).
 fn library_name(major: u32) -> String {
     if cfg!(target_os = "windows") {
-        format!("nvrtc64_{major}0_0.dll")
+        if major == 11 {
+            "nvrtc64_112_0.dll".to_owned()
+        } else {
+            format!("nvrtc64_{major}0_0.dll")
+        }
+    } else if major == 11 {
+        "libnvrtc.so.11.2".to_owned()
     } else {
         format!("libnvrtc.so.{major}")
     }
@@ -128,8 +136,72 @@ struct NvrtcSource {
 }
 
 /// The one directory and major-version policy NVRTC is loaded from.
+#[cfg(test)]
 fn source() -> Result<NvrtcSource, ToolchainUnavailable> {
-    resolve_source(std::env::var_os(DIRECTORY_SETTING), std::env::current_exe)
+    source_for_driver(None)
+}
+
+/// The one directory and major-version policy NVRTC is loaded from, with an
+/// optional legacy CUDA 11 toolkit fallback when `driver_major < BUNDLED_MAJOR`.
+fn source_for_driver(driver_major: Option<u32>) -> Result<NvrtcSource, ToolchainUnavailable> {
+    if let Some(directory) = std::env::var_os(DIRECTORY_SETTING) {
+        return Ok(NvrtcSource {
+            directory: PathBuf::from(directory),
+            allowed_majors: OVERRIDE_MAJORS,
+        });
+    }
+    if let Some(major) = driver_major {
+        if major < BUNDLED_MAJOR {
+            if let Some(legacy) = find_legacy_cuda_directory(major) {
+                return Ok(NvrtcSource {
+                    directory: legacy,
+                    allowed_majors: &[11],
+                });
+            }
+        }
+    }
+    resolve_source(None, std::env::current_exe)
+}
+
+/// Search standard CUDA toolkit locations for a legacy CUDA 11 NVRTC
+/// installation when the host driver predates [`BUNDLED_MAJOR`].
+fn find_legacy_cuda_directory(driver_major: u32) -> Option<PathBuf> {
+    if driver_major != 11 {
+        return None;
+    }
+    let lib = library_name(11);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(cuda_path) = std::env::var_os("CUDA_PATH") {
+        let base = PathBuf::from(cuda_path);
+        #[cfg(target_os = "windows")]
+        candidates.push(base.join("bin"));
+        #[cfg(not(target_os = "windows"))]
+        {
+            candidates.push(base.join("targets/x86_64-linux/lib"));
+            candidates.push(base.join("lib64"));
+            candidates.push(base.join("lib"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for dir in [
+            "/usr/local/cuda-11.8/targets/x86_64-linux/lib",
+            "/usr/local/cuda-11.8/lib64",
+            "/usr/local/cuda-11/lib64",
+            "/usr/local/cuda/targets/x86_64-linux/lib",
+            "/usr/local/cuda/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+        ] {
+            candidates.push(PathBuf::from(dir));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin",
+        ));
+    }
+    candidates.into_iter().find(|dir| dir.join(&lib).is_file())
 }
 
 /// The development setting when present (accepting [`OVERRIDE_MAJORS`]),
@@ -282,8 +354,12 @@ fn load_from(source: &NvrtcSource) -> Result<Nvrtc, ToolchainUnavailable> {
 
 impl Nvrtc {
     fn get() -> Result<Arc<Self>, ToolchainUnavailable> {
+        Self::get_for_driver(None)
+    }
+
+    fn get_for_driver(driver_major: Option<u32>) -> Result<Arc<Self>, ToolchainUnavailable> {
         NVRTC
-            .get_or_init(|| load_from(&source()?).map(Arc::new))
+            .get_or_init(|| load_from(&source_for_driver(driver_major)?).map(Arc::new))
             .clone()
     }
 
@@ -400,15 +476,22 @@ impl FormationTarget {
         }
     }
 
-    /// The `-arch=...` value passed to NVRTC.
-    pub fn nvrtc_arch_flag(self) -> String {
+    /// The `-arch=...` value passed to NVRTC for toolkit `release`.
+    /// Architecture-specific suffixes (`sm_90a`, `sm_120a`) were introduced in
+    /// CUDA 12.0; CUDA 11.x uses plain `sm_<architecture>`.
+    pub fn nvrtc_arch_flag_for(self, release_major: u32) -> String {
         match self {
-            Self::Cubin { architecture } => target(architecture),
+            Self::Cubin { architecture } => target_for_release(architecture, release_major),
             Self::Ptx {
                 virtual_architecture,
                 ..
             } => format!("compute_{virtual_architecture}"),
         }
+    }
+
+    /// The `-arch=...` value passed to NVRTC (assuming CUDA 12+).
+    pub fn nvrtc_arch_flag(self) -> String {
+        self.nvrtc_arch_flag_for(12)
     }
 
     /// Whether this formation compiles natively for the `sm_12x` architecture-
@@ -492,7 +575,7 @@ impl std::fmt::Display for Formation {
                 "nvrtc {}.{};{};{}",
                 self.release.0,
                 self.release.1,
-                target(architecture),
+                target_for_release(architecture, self.release.0),
                 self.options.join(" ")
             ),
             FormationTarget::Ptx {
@@ -558,12 +641,17 @@ pub(crate) fn select_target(device_architecture: u32, supported: &[u32]) -> Opti
 /// use every instruction of the device it is compiled for (FP4 block-scaled
 /// MMA on sm_120 and sm_121). The CUBIN runs on that architecture alone, as
 /// every formation's does.
-fn target(architecture: u32) -> String {
-    if architecture_specific(architecture) {
+fn target_for_release(architecture: u32, release_major: u32) -> String {
+    if release_major >= 12 && architecture_specific(architecture) {
         format!("sm_{architecture}a")
     } else {
         format!("sm_{architecture}")
     }
+}
+
+#[cfg(test)]
+fn target(architecture: u32) -> String {
+    target_for_release(architecture, 12)
 }
 
 /// Whether the target of `sm_<architecture>` is its architecture-specific
@@ -614,7 +702,23 @@ pub struct Cubin {
 /// `sm_<architecture>`, without compiling: what, with the source, determines
 /// its output.
 pub fn formation(architecture: u32) -> Result<Formation, NvrtcError> {
-    let nvrtc = Nvrtc::get().map_err(NvrtcError::Unavailable)?;
+    formation_with(Nvrtc::get(), architecture)
+}
+
+/// Like [`formation`], but falls back to a system CUDA 11 NVRTC toolkit when
+/// `SEISMIC_NVRTC_DIRECTORY` is unset and `driver_major < BUNDLED_MAJOR`.
+pub(crate) fn formation_for_driver(
+    architecture: u32,
+    driver_major: u32,
+) -> Result<Formation, NvrtcError> {
+    formation_with(Nvrtc::get_for_driver(Some(driver_major)), architecture)
+}
+
+fn formation_with(
+    nvrtc: Result<Arc<Nvrtc>, ToolchainUnavailable>,
+    architecture: u32,
+) -> Result<Formation, NvrtcError> {
+    let nvrtc = nvrtc.map_err(NvrtcError::Unavailable)?;
     let supported = nvrtc.supported_architectures()?;
     let target = select_target(architecture, &supported).ok_or(
         NvrtcError::UnsupportedArchitecture {
@@ -773,8 +877,11 @@ impl Nvrtc {
                 "add name expression",
             )?;
         }
-        let arch = CString::new(format!("-arch={}", formation_target.nvrtc_arch_flag()))
-            .expect("no NUL");
+        let arch = CString::new(format!(
+            "-arch={}",
+            formation_target.nvrtc_arch_flag_for(nvrtc.release.0)
+        ))
+        .expect("no NUL");
         let fixed = COMPILE_OPTIONS
             .iter()
             .map(|option| CString::new(*option).expect("no NUL"))
@@ -994,25 +1101,29 @@ mod tests {
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
         {
             assert_eq!(BUNDLED_MAJOR, 12);
-            assert_eq!(OVERRIDE_MAJORS, &[12, 13]);
+            assert_eq!(OVERRIDE_MAJORS, &[12, 13, 11]);
             assert_eq!(library_name(BUNDLED_MAJOR), "nvrtc64_120_0.dll");
         }
         #[cfg(not(target_os = "windows"))]
         {
             assert_eq!(BUNDLED_MAJOR, 12);
-            assert_eq!(OVERRIDE_MAJORS, &[12, 13]);
+            assert_eq!(OVERRIDE_MAJORS, &[12, 13, 11]);
             assert_eq!(library_name(BUNDLED_MAJOR), "libnvrtc.so.12");
         }
 
         if cfg!(target_os = "windows") {
+            assert_eq!(library_name(11), "nvrtc64_112_0.dll");
             assert_eq!(library_name(12), "nvrtc64_120_0.dll");
             assert_eq!(library_name(13), "nvrtc64_130_0.dll");
+            assert_eq!(builtins_library(11, 8), "nvrtc-builtins64_118.dll");
             assert_eq!(builtins_library(12, 9), "nvrtc-builtins64_129.dll");
             assert_eq!(builtins_library(13, 0), "nvrtc-builtins64_130.dll");
             assert_eq!(builtins_library(13, 5), "nvrtc-builtins64_135.dll");
         } else {
+            assert_eq!(library_name(11), "libnvrtc.so.11.2");
             assert_eq!(library_name(12), "libnvrtc.so.12");
             assert_eq!(library_name(13), "libnvrtc.so.13");
+            assert_eq!(builtins_library(11, 8), "libnvrtc-builtins.so.11.8");
             assert_eq!(builtins_library(12, 9), "libnvrtc-builtins.so.12.9");
             assert_eq!(builtins_library(13, 0), "libnvrtc-builtins.so.13.0");
             assert_eq!(builtins_library(13, 5), "libnvrtc-builtins.so.13.5");

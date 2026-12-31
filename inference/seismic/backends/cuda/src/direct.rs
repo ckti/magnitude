@@ -437,6 +437,37 @@ impl FormedLaunch {
         parameters.push((&mut self.scalar_results as *mut u64).cast());
         parameters
     }
+
+    /// Issue this launch directly onto `stream` (used by stream-replay
+    /// [`DirectGraph`] on drivers without CUDA 12 native graph APIs).
+    fn launch_on_stream(
+        &self,
+        context: &driver::Context,
+        stream: &driver::Stream,
+    ) -> Result<(), DriverError> {
+        let mut parameters: Vec<*mut c_void> = Vec::with_capacity(self.buffers.len() + 2);
+        parameters.extend(
+            self.buffers
+                .iter()
+                .map(|pointer| (pointer as *const u64 as *mut u64).cast::<c_void>()),
+        );
+        parameters.push((self.words.as_ptr() as *mut u8).cast());
+        parameters.push((&self.scalar_results as *const u64 as *mut u64).cast());
+        let _current = context.enter()?;
+        let status = unsafe {
+            context.enqueue().launch(
+                false,
+                self.function,
+                self.grid,
+                self.block,
+                self.shared_bytes,
+                stream.raw(),
+                parameters.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        context.driver.check(status, "native kernel launch")
+    }
 }
 
 /// One kernel node of a [`DirectGraph`]: its safe initial placeholder launch
@@ -1029,12 +1060,139 @@ struct UploadNode {
     enabled: bool,
 }
 
+/// One recorded step replayed directly on a CUDA stream when the driver lacks
+/// CUDA 12.0+ native graph APIs (e.g. Driver 470 / CUDA 11.4 on Kepler `sm_37`).
+enum ReplayOp {
+    Upload(usize),
+    Kernel(usize),
+    Mark(usize),
+    Word(usize),
+    External(usize),
+    InlineMemcpyDtoH {
+        dst_host: usize,
+        src_dev: u64,
+        bytes: usize,
+    },
+    InlineMemcpyHtoD {
+        dst_dev: u64,
+        src_host: usize,
+        bytes: usize,
+    },
+    InlineBatchMemOp(Vec<(BatchOpKind, u64, u32)>),
+    InlineKernel(DirectExternalOp),
+}
+
+/// Issue one [`DirectExternalOp`] directly onto `stream`.
+fn issue_external_op_on_stream(
+    context: &driver::Context,
+    stream: &driver::Stream,
+    op: &DirectExternalOp,
+) -> Result<(), DriverError> {
+    let _current = context.enter()?;
+    match &op.inner {
+        DirectExternalOpInner::BatchMemOp(ops) => {
+            if ops.is_empty() {
+                return Ok(());
+            }
+            if let Some(batch_fn) = context.driver.stream_batch_mem_op {
+                let mut raw_ops: Vec<driver::StreamMemOp> = ops
+                    .iter()
+                    .map(|&(kind, addr, val)| kind.to_raw(addr, val))
+                    .collect();
+                let count = std::ffi::c_uint::try_from(raw_ops.len()).map_err(|_| DriverError {
+                    operation: "stream batch mem op",
+                    code: 0,
+                    description: "batch mem op count exceeds u32".into(),
+                })?;
+                let status = unsafe { batch_fn(stream.raw(), count, raw_ops.as_mut_ptr(), 0) };
+                context.driver.check(status, "stream batch mem op")?;
+            } else {
+                for &(kind, addr, val) in ops {
+                    let word_op = match kind {
+                        BatchOpKind::WaitGeq => driver::WordOperation::Wait,
+                        BatchOpKind::WaitEq => driver::WordOperation::WaitEq,
+                        BatchOpKind::Write => driver::WordOperation::Write,
+                    };
+                    context.enqueue_word_op(stream.raw(), word_op, addr, val)?;
+                }
+            }
+        }
+        DirectExternalOpInner::Kernel {
+            function,
+            grid,
+            block,
+            shared_bytes,
+            param_bytes,
+            param_offsets,
+            ..
+        } => {
+            let mut params = DirectExternalOp::kernel_param_ptrs(param_bytes, param_offsets)
+                .map_err(|e| DriverError {
+                    operation: "external kernel launch",
+                    code: 0,
+                    description: e.to_string(),
+                })?;
+            let status = unsafe {
+                context.enqueue().launch(
+                    false,
+                    function.raw(),
+                    *grid,
+                    *block,
+                    *shared_bytes,
+                    stream.raw(),
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            context.driver.check(status, "external kernel launch")?;
+        }
+        DirectExternalOpInner::MemcpyDtoH {
+            dst_host,
+            src_dev,
+            bytes,
+        } => {
+            if *bytes > 0 {
+                let status = unsafe {
+                    context
+                        .enqueue()
+                        .download_async((*dst_host as *mut u8).cast(), *src_dev, *bytes, stream.raw())
+                };
+                context.driver.check(status, "external memcpy DtoH")?;
+            }
+        }
+        DirectExternalOpInner::MemcpyHtoD {
+            dst_dev,
+            src_host,
+            bytes,
+        } => {
+            if *bytes > 0 {
+                let status = unsafe {
+                    context.enqueue().upload_async(
+                        *dst_dev,
+                        (*src_host as *const u8).cast(),
+                        *bytes,
+                        stream.raw(),
+                    )
+                };
+                context.driver.check(status, "external memcpy HtoD")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Forms a [`DirectGraph`]: the launches of one submission, each after the
 /// earlier ones it depends on.
 pub struct DirectGraphBuilder {
     builder_id: u64,
     device: Device,
-    graph: driver::Graph,
+    /// Present on CUDA 12.0+ drivers; `None` on legacy CUDA 11.x drivers where
+    /// [`DirectGraph`] replays recorded steps directly onto the stream.
+    graph: Option<driver::Graph>,
+    /// Ordered step list populated when `graph` is `None`.
+    replay_ops: Vec<ReplayOp>,
+    /// Number of mark nodes added so far (indexes into `GraphMarks::sampled`).
+    mark_count: usize,
     /// Host-to-device upload-mirror memcpy nodes, in order of addition.
     uploads: Vec<UploadNode>,
     /// Each kernel node as formed, in order of addition.
@@ -1085,10 +1243,17 @@ impl WordKind {
 
 impl DirectGraphBuilder {
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
+        let graph = if device.context().driver.supports_native_graphs() {
+            Some(driver::Graph::new(device.context()).map_err(submission)?)
+        } else {
+            None
+        };
         Ok(Self {
             builder_id: NEXT_DAG_BUILDER_ID.fetch_add(1, Ordering::Relaxed),
             device: device.clone(),
-            graph: driver::Graph::new(device.context()).map_err(submission)?,
+            graph,
+            replay_ops: Vec::new(),
+            mark_count: 0,
             uploads: Vec::new(),
             nodes: Vec::new(),
             rest: None,
@@ -1098,6 +1263,14 @@ impl DirectGraphBuilder {
             host_gated: false,
             launches: GraphCensus::default(),
         })
+    }
+
+    fn push_replay_op(&mut self, op: ReplayOp) -> Result<driver::DagNodeId, ExecutionError> {
+        let idx = u32::try_from(self.replay_ops.len()).map_err(|_| {
+            ExecutionError::SubmissionFailed("CUDA stream-replay op count exceeds u32".into())
+        })?;
+        self.replay_ops.push(op);
+        Ok(driver::DagNodeId(idx))
     }
 
     fn resolve_deps(&self, deps: &[DagToken]) -> Result<Vec<driver::DagNodeId>, ExecutionError> {
@@ -1129,9 +1302,15 @@ impl DirectGraphBuilder {
             ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
         })?;
         assert!(count > 0, "a graph upload mirror placeholder must copy at least one byte");
-        self.graph
-            .push_upload(dst_device, src_host, count)
-            .map_err(|error| self.driver_error(0, error))?;
+        let upload_index = self.uploads.len();
+        if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            graph
+                .push_upload(dst_device, src_host, count)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?;
+        } else {
+            self.push_replay_op(ReplayOp::Upload(upload_index))?;
+        }
         self.uploads.push(UploadNode {
             placeholder_dst: dst_device,
             placeholder_src: src_host as usize,
@@ -1159,10 +1338,15 @@ impl DirectGraphBuilder {
             ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
         })?;
         assert!(count > 0, "a graph upload mirror placeholder must copy at least one byte");
-        let id = self
-            .graph
-            .push_upload_deps(dst_device, src_host, count, &dep_ids)
-            .map_err(|error| self.driver_error(0, error))?;
+        let upload_index = self.uploads.len();
+        let id = if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            graph
+                .push_upload_deps(dst_device, src_host, count, &dep_ids)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?
+        } else {
+            self.push_replay_op(ReplayOp::Upload(upload_index))?
+        };
         self.uploads.push(UploadNode {
             placeholder_dst: dst_device,
             placeholder_src: src_host as usize,
@@ -1187,10 +1371,18 @@ impl DirectGraphBuilder {
         deps: &[DagToken],
     ) -> Result<DagToken, ExecutionError> {
         let dep_ids = self.resolve_deps(deps)?;
-        let id = self
-            .graph
-            .push_memcpy_dtoh_deps(dst_host, src_dev, bytes, &dep_ids)
-            .map_err(|error| self.driver_error(0, error))?;
+        let id = if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            graph
+                .push_memcpy_dtoh_deps(dst_host, src_dev, bytes, &dep_ids)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?
+        } else {
+            self.push_replay_op(ReplayOp::InlineMemcpyDtoH {
+                dst_host: dst_host as usize,
+                src_dev,
+                bytes,
+            })?
+        };
         self.count_launch()?;
         Ok(DagToken { builder_id: self.builder_id, id })
     }
@@ -1205,10 +1397,18 @@ impl DirectGraphBuilder {
         deps: &[DagToken],
     ) -> Result<DagToken, ExecutionError> {
         let dep_ids = self.resolve_deps(deps)?;
-        let id = self
-            .graph
-            .push_memcpy_htod_deps(dst_dev, src_host, bytes, &dep_ids)
-            .map_err(|error| self.driver_error(0, error))?;
+        let id = if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            graph
+                .push_memcpy_htod_deps(dst_dev, src_host, bytes, &dep_ids)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?
+        } else {
+            self.push_replay_op(ReplayOp::InlineMemcpyHtoD {
+                dst_dev,
+                src_host: src_host as usize,
+                bytes,
+            })?
+        };
         self.count_launch()?;
         Ok(DagToken { builder_id: self.builder_id, id })
     }
@@ -1221,17 +1421,21 @@ impl DirectGraphBuilder {
         deps: &[DagToken],
     ) -> Result<DagToken, ExecutionError> {
         let dep_ids = self.resolve_deps(deps)?;
-        let raw_ops: Vec<driver::StreamMemOp> = ops
-            .iter()
-            .map(|&(kind, addr, val)| kind.to_raw(addr, val))
-            .collect();
         if ops.iter().any(|&(kind, _, _)| kind.is_wait()) {
             self.mark_host_gated();
         }
-        let id = self
-            .graph
-            .push_batch_mem_ops_deps(&raw_ops, &dep_ids)
-            .map_err(|error| self.driver_error(0, error))?;
+        let id = if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            let raw_ops: Vec<driver::StreamMemOp> = ops
+                .iter()
+                .map(|&(kind, addr, val)| kind.to_raw(addr, val))
+                .collect();
+            graph
+                .push_batch_mem_ops_deps(&raw_ops, &dep_ids)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?
+        } else {
+            self.push_replay_op(ReplayOp::InlineBatchMemOp(ops.to_vec()))?
+        };
         self.count_launch()?;
         Ok(DagToken { builder_id: self.builder_id, id })
     }
@@ -1262,16 +1466,21 @@ impl DirectGraphBuilder {
         if *host_gated {
             self.mark_host_gated();
         }
-        let id = DirectExternalOp::with_kernel_params(
-            *function,
-            *grid,
-            *block,
-            *shared_bytes,
-            param_bytes,
-            param_offsets,
-            |node_params| self.graph.push_raw_kernel_deps(node_params, &dep_ids),
-        )?
-        .map_err(|error| self.driver_error(0, error))?;
+        let id = if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            DirectExternalOp::with_kernel_params(
+                *function,
+                *grid,
+                *block,
+                *shared_bytes,
+                param_bytes,
+                param_offsets,
+                |node_params| graph.push_raw_kernel_deps(node_params, &dep_ids),
+            )?
+            .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?
+        } else {
+            self.push_replay_op(ReplayOp::InlineKernel(op.clone()))?
+        };
         self.retain_owner(_owner);
         self.count_launch()?;
         Ok(DagToken { builder_id: self.builder_id, id })
@@ -1282,17 +1491,20 @@ impl DirectGraphBuilder {
     pub fn external_op(&mut self, op: DirectExternalOp) -> Result<(), ExecutionError> {
         match &op.inner {
             DirectExternalOpInner::BatchMemOp(ops) => {
-                let raw_ops: Vec<driver::StreamMemOp> = ops
-                    .iter()
-                    .map(|&(kind, addr, val)| kind.to_raw(addr, val))
-                    .collect();
                 let has_wait = ops.iter().any(|&(kind, _, _)| kind.is_wait());
                 if has_wait {
                     self.host_gated = true;
                 }
-                self.graph
-                    .push_batch_mem_ops(&raw_ops, has_wait)
-                    .map_err(|error| self.driver_error(0, error))?;
+                if let Some(graph) = &mut self.graph {
+                    let device = &self.device;
+                    let raw_ops: Vec<driver::StreamMemOp> = ops
+                        .iter()
+                        .map(|&(kind, addr, val)| kind.to_raw(addr, val))
+                        .collect();
+                    graph
+                        .push_batch_mem_ops(&raw_ops, has_wait)
+                        .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?;
+                }
             }
             DirectExternalOpInner::Kernel {
                 function,
@@ -1307,16 +1519,19 @@ impl DirectGraphBuilder {
                 if *host_gated {
                     self.host_gated = true;
                 }
-                DirectExternalOp::with_kernel_params(
-                    *function,
-                    *grid,
-                    *block,
-                    *shared_bytes,
-                    param_bytes,
-                    param_offsets,
-                    |node_params| self.graph.push_raw_kernel(node_params, *host_gated).map(|_| ()),
-                )?
-                .map_err(|error| self.driver_error(0, error))?;
+                if let Some(graph) = &mut self.graph {
+                    let device = &self.device;
+                    DirectExternalOp::with_kernel_params(
+                        *function,
+                        *grid,
+                        *block,
+                        *shared_bytes,
+                        param_bytes,
+                        param_offsets,
+                        |node_params| graph.push_raw_kernel(node_params, *host_gated).map(|_| ()),
+                    )?
+                    .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?;
+                }
                 self.retain_owner(_owner);
             }
             DirectExternalOpInner::MemcpyDtoH {
@@ -1324,21 +1539,31 @@ impl DirectGraphBuilder {
                 src_dev,
                 bytes,
             } => {
-                let params = driver::Memcpy3DParams::device_to_host(*dst_host as *mut u8, *src_dev, *bytes);
-                self.graph
-                    .push_external_memcpy(&params)
-                    .map_err(|error| self.driver_error(0, error))?;
+                if let Some(graph) = &mut self.graph {
+                    let device = &self.device;
+                    let params = driver::Memcpy3DParams::device_to_host(*dst_host as *mut u8, *src_dev, *bytes);
+                    graph
+                        .push_external_memcpy(&params)
+                        .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?;
+                }
             }
             DirectExternalOpInner::MemcpyHtoD {
                 dst_dev,
                 src_host,
                 bytes,
             } => {
-                let params = driver::Memcpy3DParams::host_to_device(*dst_dev, *src_host as *const u8, *bytes);
-                self.graph
-                    .push_external_memcpy(&params)
-                    .map_err(|error| self.driver_error(0, error))?;
+                if let Some(graph) = &mut self.graph {
+                    let device = &self.device;
+                    let params = driver::Memcpy3DParams::host_to_device(*dst_dev, *src_host as *const u8, *bytes);
+                    graph
+                        .push_external_memcpy(&params)
+                        .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?;
+                }
             }
+        }
+        let ext_index = self.external_ops.len();
+        if self.graph.is_none() {
+            self.push_replay_op(ReplayOp::External(ext_index))?;
         }
         self.external_ops.push(op);
         self.count_launch()
@@ -1359,7 +1584,9 @@ impl DirectGraphBuilder {
     /// queue.
     pub fn mark_host_gated(&mut self) {
         self.host_gated = true;
-        self.graph.mark_wait_barrier();
+        if let Some(graph) = &mut self.graph {
+            graph.mark_wait_barrier();
+        }
     }
 
     /// Add a gate after the nodes added so far: the graph's later nodes run
@@ -1387,9 +1614,15 @@ impl DirectGraphBuilder {
     fn push_word(&mut self, word: &HostWord, value: u32, kind: WordKind) -> Result<(), ExecutionError> {
         let id = word.identity();
         let address = word.device_address();
-        self.graph
-            .push_word(kind.operation(), address, value)
-            .map_err(|error| self.driver_error(0, error))?;
+        let word_index = self.words.len();
+        if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            graph
+                .push_word(kind.operation(), address, value)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?;
+        } else {
+            self.push_replay_op(ReplayOp::Word(word_index))?;
+        }
         self.count_launch()?;
         self.words.push(WordNode { id, address, value, kind });
         Ok(())
@@ -1404,7 +1637,16 @@ impl DirectGraphBuilder {
             Some(rest) => rest.clone(),
             None => Arc::new(Event::stamp(self.device.context()).map_err(|error| self.driver_error(0, error))?),
         };
-        self.graph.push_mark(&rest).map_err(|error| self.driver_error(0, error))?;
+        let mark_index = self.mark_count;
+        if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            graph
+                .push_mark(&rest)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?;
+        } else {
+            self.push_replay_op(ReplayOp::Mark(mark_index))?;
+        }
+        self.mark_count += 1;
         self.rest = Some(rest);
         self.count_launch()
     }
@@ -1418,9 +1660,17 @@ impl DirectGraphBuilder {
     /// copied into the graph.
     pub fn launch(&mut self, launch: &DirectLaunch<'_>, after: &[usize], enabled: bool) -> Result<(), ExecutionError> {
         let mut formed = FormedLaunch::form(&self.device, launch, enabled)?;
-        let mut parameters = formed.parameters();
-        let node = formed.node(&mut parameters);
-        self.graph.push_kernel(&node, formed.edge, after).map_err(|error| self.driver_error(0, error))?;
+        let node_index = self.nodes.len();
+        if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            let mut parameters = formed.parameters();
+            let node = formed.node(&mut parameters);
+            graph
+                .push_kernel(&node, formed.edge, after)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?;
+        } else {
+            self.push_replay_op(ReplayOp::Kernel(node_index))?;
+        }
         self.nodes.push(GraphNode { placeholder: formed.clone(), launch: formed, enabled });
         // Its memory follows no parameter byte
         // (`seismic_compiler::graph_cost::argument_bytes`).
@@ -1439,13 +1689,17 @@ impl DirectGraphBuilder {
     ) -> Result<(usize, DagToken), ExecutionError> {
         let dep_ids = self.resolve_deps(external_deps)?;
         let mut formed = FormedLaunch::form(&self.device, launch, enabled)?;
-        let mut parameters = formed.parameters();
-        let node = formed.node(&mut parameters);
-        let id = self
-            .graph
-            .push_kernel_deps(&node, formed.edge, after, &dep_ids, allow_programmatic)
-            .map_err(|error| self.driver_error(0, error))?;
         let index = self.nodes.len();
+        let id = if let Some(graph) = &mut self.graph {
+            let device = &self.device;
+            let mut parameters = formed.parameters();
+            let node = formed.node(&mut parameters);
+            graph
+                .push_kernel_deps(&node, formed.edge, after, &dep_ids, allow_programmatic)
+                .map_err(|error| graph_driver_error(0, || device.refusal_reading(), error))?
+        } else {
+            self.push_replay_op(ReplayOp::Kernel(index))?
+        };
         self.nodes.push(GraphNode {
             placeholder: formed.clone(),
             launch: formed,
@@ -1463,47 +1717,70 @@ impl DirectGraphBuilder {
     /// so it is charged to the device store's own entry as taken, never
     /// refused.
     pub fn instantiate(self) -> Result<DirectGraph, ExecutionError> {
-        let census = GraphCensus::graph(self.launches).ok_or_else(|| {
+        let Self {
+            device,
+            graph,
+            replay_ops,
+            uploads,
+            nodes,
+            rest,
+            words,
+            external_ops,
+            retained_owners,
+            host_gated,
+            launches,
+            ..
+        } = self;
+        let census = GraphCensus::graph(launches).ok_or_else(|| {
             ExecutionError::SubmissionFailed("a graph's census overflows".into())
         })?;
         // The driver refusing memory for the graph is a capacity refusal of
         // what its census takes; any other failure the submission's.
-        let required = crate::graph_cost::census_bytes(&self.device, census);
-        let refused = |error: driver::DriverError| self.driver_error(required, error);
-        // The driver's instantiation and the record of what it took are one
-        // change.
-        let change = self.device.graphs().entry().change();
-        let exec = self.graph.instantiate().map_err(refused)?;
-        for (index, node) in self.nodes.iter().enumerate() {
-            if !node.enabled {
-                exec.set_enabled(self.graph.node(index), false).map_err(refused)?;
+        let required = crate::graph_cost::census_bytes(&device, census);
+        let refused = |error: driver::DriverError| {
+            graph_driver_error(required, || device.refusal_reading(), error)
+        };
+        let launched = Event::sync_only(device.context()).map_err(refused)?;
+        let (exec_opt, graph_opt) = if let Some(graph) = graph {
+            // The driver's instantiation and the record of what it took are one
+            // change.
+            let change = device.graphs().entry().change();
+            let exec = graph.instantiate().map_err(refused)?;
+            for (index, node) in nodes.iter().enumerate() {
+                if !node.enabled {
+                    exec.set_enabled(graph.node(index), false).map_err(refused)?;
+                }
             }
-        }
-        exec.upload(self.device.stream()).map_err(refused)?;
-        // `cuGraphUpload` enqueues asynchronous work on the device stream;
-        // finish it with `cuStreamSynchronize` after blocking wait so
-        // back-to-back graph recordings (`cuda::record_run`) observe
-        // `cuStreamQuery == CUDA_SUCCESS` on WDDM.
-        self.device.stream().synchronize().map_err(refused)?;
-        self.device.stream().synchronize_direct().map_err(refused)?;
-        let launched = Event::sync_only(self.device.context()).map_err(refused)?;
-        self.device.graphs().instantiated(&change, census)?;
+            exec.upload(device.stream()).map_err(refused)?;
+            // `cuGraphUpload` enqueues asynchronous work on the device stream;
+            // finish it with `cuStreamSynchronize` after blocking wait so
+            // back-to-back graph recordings (`cuda::record_run`) observe
+            // `cuStreamQuery == CUDA_SUCCESS` on WDDM.
+            device.stream().synchronize().map_err(refused)?;
+            device.stream().synchronize_direct().map_err(refused)?;
+            device.graphs().instantiated(&change, census)?;
+            (Some(exec), Some(graph))
+        } else {
+            (None, None)
+        };
         let exec = Arc::new(GraphExecOwner {
-            exec: Some(exec),
+            exec: exec_opt,
             census,
-            device: self.device.clone(),
-            _retained_owners: self.retained_owners,
+            device: device.clone(),
+            _retained_owners: retained_owners,
         });
         Ok(DirectGraph {
             exec,
             launched,
-            marks: self.rest.map(GraphMarks::new),
-            graph: self.graph,
-            uploads: self.uploads,
-            nodes: self.nodes,
-            words: self.words,
-            external_ops: self.external_ops,
-            host_gated: self.host_gated,
+            marks: rest.map(GraphMarks::new),
+            graph: graph_opt,
+            replay_ops,
+            device,
+            uploads,
+            nodes,
+            words,
+            external_ops,
+            host_gated,
             census,
         })
     }
@@ -1521,25 +1798,22 @@ struct GraphExecOwner {
     _retained_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
-impl GraphExecOwner {
-    fn raw(&self) -> &driver::GraphExec {
-        self.exec
-            .as_ref()
-            .expect("GraphExecOwner::exec is present until drop")
-    }
-}
-
 impl Drop for GraphExecOwner {
     fn drop(&mut self) {
         // Destroy the driver executable before releasing its graph-pool census.
-        drop(self.exec.take());
-        self.device.graphs().dropped(self.census);
+        // Only decrement the graph pool if a native graph was instantiated.
+        if let Some(exec) = self.exec.take() {
+            drop(exec);
+            self.device.graphs().dropped(self.census);
+        }
     }
 }
 
 /// An instantiated CUDA graph of direct launches with fixed arguments. One
 /// graph launch replaces its launches' individual driver calls; the device
-/// runs each once those it depends on completed.
+/// runs each once those it depends on completed. On drivers without CUDA 12
+/// graph support (e.g. Driver 470 / CUDA 11.4), replays each enabled step
+/// directly onto the stream.
 pub struct DirectGraph {
     exec: Arc<GraphExecOwner>,
     /// Recorded behind each launch of the graph ([`DirectBatch::replay`]):
@@ -1549,8 +1823,13 @@ pub struct DirectGraph {
     /// The graph's mark nodes, where it has any.
     marks: Option<GraphMarks>,
     /// The graph `exec` was instantiated from, whose nodes name the
-    /// launches a parameter update sets ([`Self::bind`]).
-    graph: driver::Graph,
+    /// launches a parameter update sets ([`Self::bind`]); `None` in
+    /// stream-replay mode.
+    graph: Option<driver::Graph>,
+    /// Ordered step list used when `graph` is `None`.
+    replay_ops: Vec<ReplayOp>,
+    /// Owning device context for stream-replay launches.
+    device: Device,
     /// Host-to-device upload-mirror memcpy nodes as the executable binds them now.
     uploads: Vec<UploadNode>,
     /// Each kernel node as the executable binds it now.
@@ -1567,6 +1846,108 @@ pub struct DirectGraph {
 }
 
 impl DirectGraph {
+    /// Launch this graph onto `stream`, either via native `cuGraphLaunch` or by
+    /// replaying its enabled operations directly onto `stream`.
+    fn launch_on_stream(&self, stream: &driver::Stream) -> Result<(), DriverError> {
+        if let Some(exec) = self.exec.exec.as_ref() {
+            return exec.launch(stream);
+        }
+        let context = self.device.context();
+        for op in &self.replay_ops {
+            match op {
+                ReplayOp::Upload(index) => {
+                    let upload = &self.uploads[*index];
+                    if upload.enabled && upload.bytes > 0 {
+                        let _current = context.enter()?;
+                        let status = unsafe {
+                            context.enqueue().upload_async(
+                                upload.dst_device,
+                                (upload.src_host as *const u8).cast(),
+                                upload.bytes,
+                                stream.raw(),
+                            )
+                        };
+                        context.driver.check(status, "host-to-device copy")?;
+                    }
+                }
+                ReplayOp::Kernel(index) => {
+                    let node = &self.nodes[*index];
+                    if node.enabled {
+                        node.launch.launch_on_stream(context, stream)?;
+                    }
+                }
+                ReplayOp::Mark(index) => {
+                    if let Some(marks) = &self.marks {
+                        let event = marks.sampled.get(*index).unwrap_or(&marks.rest);
+                        event.record(stream)?;
+                    }
+                }
+                ReplayOp::Word(index) => {
+                    let word = &self.words[*index];
+                    context.enqueue_word_op(
+                        stream.raw(),
+                        word.kind.operation(),
+                        word.address,
+                        word.value,
+                    )?;
+                }
+                ReplayOp::External(index) => {
+                    issue_external_op_on_stream(context, stream, &self.external_ops[*index])?;
+                }
+                ReplayOp::InlineMemcpyDtoH {
+                    dst_host,
+                    src_dev,
+                    bytes,
+                } => {
+                    if *bytes > 0 {
+                        let _current = context.enter()?;
+                        let status = unsafe {
+                            context.enqueue().download_async(
+                                (*dst_host as *mut u8).cast(),
+                                *src_dev,
+                                *bytes,
+                                stream.raw(),
+                            )
+                        };
+                        context.driver.check(status, "external memcpy DtoH")?;
+                    }
+                }
+                ReplayOp::InlineMemcpyHtoD {
+                    dst_dev,
+                    src_host,
+                    bytes,
+                } => {
+                    if *bytes > 0 {
+                        let _current = context.enter()?;
+                        let status = unsafe {
+                            context.enqueue().upload_async(
+                                *dst_dev,
+                                (*src_host as *const u8).cast(),
+                                *bytes,
+                                stream.raw(),
+                            )
+                        };
+                        context.driver.check(status, "external memcpy HtoD")?;
+                    }
+                }
+                ReplayOp::InlineBatchMemOp(ops) => {
+                    for &(kind, addr, val) in ops {
+                        let word_op = match kind {
+                            BatchOpKind::WaitGeq => driver::WordOperation::Wait,
+                            BatchOpKind::WaitEq => driver::WordOperation::WaitEq,
+                            BatchOpKind::Write => driver::WordOperation::Write,
+                        };
+                        context.enqueue_word_op(stream.raw(), word_op, addr, val)?;
+                    }
+                }
+                ReplayOp::InlineKernel(op) => {
+                    issue_external_op_on_stream(context, stream, op)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this graph waits on a host signal (either `WordKind::Wait` or
     /// an in-kernel spinning park).
     pub fn is_host_gated(&self) -> bool {
@@ -1597,10 +1978,10 @@ impl DirectGraph {
         let id = word.identity();
         let address = word.device_address();
         if (node.id, node.address, node.value) != (id, address, value) {
-            self.exec
-                .raw()
-                .set_word(self.graph.word(index), node.kind.operation(), address, value)
-                .map_err(submission)?;
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                exec.set_word(graph.word(index), node.kind.operation(), address, value)
+                    .map_err(submission)?;
+            }
             (node.id, node.address, node.value) = (id, address, value);
         }
         Ok(())
@@ -1624,7 +2005,9 @@ impl DirectGraph {
         }
         for (node, (stamps, mark)) in marks.iter().enumerate() {
             let event = stamps.events[*mark].clone();
-            self.exec.raw().set_event(self.graph.mark(node), &event).map_err(submission)?;
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                exec.set_event(graph.mark(node), &event).map_err(submission)?;
+            }
             if node < state.sampled.len() {
                 state.sampled[node] = event;
             } else {
@@ -1635,7 +2018,9 @@ impl DirectGraph {
         // every still-referenced event alive in `state.sampled`.
         while state.sampled.len() > marks.len() {
             let node = state.sampled.len() - 1;
-            self.exec.raw().set_event(self.graph.mark(node), &state.rest).map_err(submission)?;
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                exec.set_event(graph.mark(node), &state.rest).map_err(submission)?;
+            }
             state.sampled.pop();
         }
         Ok(())
@@ -1667,9 +2052,11 @@ impl DirectGraph {
                 "a graph's launch binds only parameters: its shape fixes its edges"
             );
             if formed != current.launch {
-                let mut parameters = formed.parameters();
-                let params = formed.node(&mut parameters);
-                self.exec.raw().set_kernel(self.graph.node(node), &params).map_err(submission)?;
+                if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                    let mut parameters = formed.parameters();
+                    let params = formed.node(&mut parameters);
+                    exec.set_kernel(graph.node(node), &params).map_err(submission)?;
+                }
                 current.launch = formed;
             }
         }
@@ -1689,59 +2076,53 @@ impl DirectGraph {
         if current == op {
             return Ok(());
         }
-        let handle = self.graph.external_op(index);
-        match &op.inner {
-            DirectExternalOpInner::BatchMemOp(ops) => {
-                let raw_ops: Vec<driver::StreamMemOp> = ops
-                    .iter()
-                    .map(|&(kind, addr, val)| kind.to_raw(addr, val))
-                    .collect();
-                self.exec
-                    .raw()
-                    .set_batch_mem_ops(handle, &raw_ops)
-                    .map_err(submission)?;
-            }
-            DirectExternalOpInner::Kernel {
-                function,
-                grid,
-                block,
-                shared_bytes,
-                param_bytes,
-                param_offsets,
-                ..
-            } => {
-                DirectExternalOp::with_kernel_params(
-                    *function,
-                    *grid,
-                    *block,
-                    *shared_bytes,
+        if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+            let handle = graph.external_op(index);
+            match &op.inner {
+                DirectExternalOpInner::BatchMemOp(ops) => {
+                    let raw_ops: Vec<driver::StreamMemOp> = ops
+                        .iter()
+                        .map(|&(kind, addr, val)| kind.to_raw(addr, val))
+                        .collect();
+                    exec.set_batch_mem_ops(handle, &raw_ops)
+                        .map_err(submission)?;
+                }
+                DirectExternalOpInner::Kernel {
+                    function,
+                    grid,
+                    block,
+                    shared_bytes,
                     param_bytes,
                     param_offsets,
-                    |node_params| self.exec.raw().set_kernel(handle, node_params),
-                )?
-                .map_err(submission)?;
-            }
-            DirectExternalOpInner::MemcpyDtoH {
-                dst_host,
-                src_dev,
-                bytes,
-            } => {
-                let params = driver::Memcpy3DParams::device_to_host(*dst_host as *mut u8, *src_dev, *bytes);
-                self.exec
-                    .raw()
-                    .set_memcpy(handle, &params)
+                    ..
+                } => {
+                    DirectExternalOp::with_kernel_params(
+                        *function,
+                        *grid,
+                        *block,
+                        *shared_bytes,
+                        param_bytes,
+                        param_offsets,
+                        |node_params| exec.set_kernel(handle, node_params),
+                    )?
                     .map_err(submission)?;
-            }
-            DirectExternalOpInner::MemcpyHtoD {
-                dst_dev,
-                src_host,
-                bytes,
-            } => {
-                let params = driver::Memcpy3DParams::host_to_device(*dst_dev, *src_host as *const u8, *bytes);
-                self.exec
-                    .raw()
-                    .set_memcpy(handle, &params)
-                    .map_err(submission)?;
+                }
+                DirectExternalOpInner::MemcpyDtoH {
+                    dst_host,
+                    src_dev,
+                    bytes,
+                } => {
+                    let params = driver::Memcpy3DParams::device_to_host(*dst_host as *mut u8, *src_dev, *bytes);
+                    exec.set_memcpy(handle, &params).map_err(submission)?;
+                }
+                DirectExternalOpInner::MemcpyHtoD {
+                    dst_dev,
+                    src_host,
+                    bytes,
+                } => {
+                    let params = driver::Memcpy3DParams::host_to_device(*dst_dev, *src_host as *const u8, *bytes);
+                    exec.set_memcpy(handle, &params).map_err(submission)?;
+                }
             }
         }
         *current = op.clone();
@@ -1775,16 +2156,12 @@ impl DirectGraph {
         src_host: *const u8,
         bytes: u64,
     ) -> Result<(), ExecutionError> {
-        let Some(current) = self.uploads.get_mut(index) else {
-            panic!("DirectGraph::bind_upload_at: graph has no upload mirror node {index}");
-        };
-        let handle = self
-            .graph
-            .upload_node_at(index)
-            .expect("upload mirror handle matches DirectGraph::uploads");
         if bytes == 0 {
             return self.disable_upload_at(index);
         }
+        let Some(current) = self.uploads.get_mut(index) else {
+            panic!("DirectGraph::bind_upload_at: graph has no upload mirror node {index}");
+        };
         let count = usize::try_from(bytes).map_err(|_| {
             ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
         })?;
@@ -1792,10 +2169,13 @@ impl DirectGraph {
         if (current.dst_id, current.dst_device, current.src_id, current.src_host, current.bytes)
             != (dst_id, dst_device, src_id, src_addr, count)
         {
-            self.exec
-                .raw()
-                .set_upload(handle, dst_device, src_host, count)
-                .map_err(submission)?;
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                let handle = graph
+                    .upload_node_at(index)
+                    .expect("upload mirror handle matches DirectGraph::uploads");
+                exec.set_upload(handle, dst_device, src_host, count)
+                    .map_err(submission)?;
+            }
             current.dst_id = dst_id;
             current.dst_device = dst_device;
             current.src_id = src_id;
@@ -1803,7 +2183,12 @@ impl DirectGraph {
             current.bytes = count;
         }
         if !current.enabled {
-            self.exec.raw().set_enabled(handle, true).map_err(submission)?;
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                let handle = graph
+                    .upload_node_at(index)
+                    .expect("upload mirror handle matches DirectGraph::uploads");
+                exec.set_enabled(handle, true).map_err(submission)?;
+            }
             current.enabled = true;
         }
         Ok(())
@@ -1821,20 +2206,19 @@ impl DirectGraph {
         let Some(current) = self.uploads.get_mut(index) else {
             return Ok(());
         };
-        let handle = self
-            .graph
-            .upload_node_at(index)
-            .expect("upload mirror handle matches DirectGraph::uploads");
         if (current.dst_id, current.src_id) != (0, 0) {
-            self.exec
-                .raw()
-                .set_upload(
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                let handle = graph
+                    .upload_node_at(index)
+                    .expect("upload mirror handle matches DirectGraph::uploads");
+                exec.set_upload(
                     handle,
                     current.placeholder_dst,
                     current.placeholder_src as *const u8,
                     4,
                 )
                 .map_err(submission)?;
+            }
             current.dst_id = 0;
             current.dst_device = current.placeholder_dst;
             current.src_id = 0;
@@ -1842,7 +2226,12 @@ impl DirectGraph {
             current.bytes = 4;
         }
         if current.enabled {
-            self.exec.raw().set_enabled(handle, false).map_err(submission)?;
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                let handle = graph
+                    .upload_node_at(index)
+                    .expect("upload mirror handle matches DirectGraph::uploads");
+                exec.set_enabled(handle, false).map_err(submission)?;
+            }
             current.enabled = false;
         }
         Ok(())
@@ -1859,16 +2248,19 @@ impl DirectGraph {
         let current = &mut self.nodes[node];
         if !enabled && current.launch != current.placeholder {
             let mut restored = current.placeholder.clone();
-            let mut parameters = restored.parameters();
-            let params = restored.node(&mut parameters);
-            self.exec
-                .raw()
-                .set_kernel(self.graph.node(node), &params)
-                .map_err(submission)?;
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                let mut parameters = restored.parameters();
+                let params = restored.node(&mut parameters);
+                exec.set_kernel(graph.node(node), &params)
+                    .map_err(submission)?;
+            }
             current.launch = restored;
         }
         if enabled != current.enabled {
-            self.exec.raw().set_enabled(self.graph.node(node), enabled).map_err(submission)?;
+            if let (Some(graph), Some(exec)) = (&self.graph, self.exec.exec.as_ref()) {
+                exec.set_enabled(graph.node(node), enabled)
+                    .map_err(submission)?;
+            }
             current.enabled = enabled;
         }
         Ok(())
@@ -2417,14 +2809,7 @@ impl DirectBatch {
         } else {
             None
         };
-        if let Err(err) = self.word_operation(
-            word,
-            value,
-            driver::WordOperation::Wait.flags(),
-            |issue, stream, address, value, flags| unsafe {
-                issue.wait_value_32(stream, address, value, flags)
-            },
-        ) {
+        if let Err(err) = self.word_operation(word, value, driver::WordOperation::Wait) {
             if acquired_host_gated.is_some() {
                 self.host_gated = None;
             }
@@ -2447,9 +2832,7 @@ impl DirectBatch {
     /// its writes visible first (`cuStreamWriteValue32` with its memory
     /// barrier).
     pub fn write_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
-        self.word_operation(word, value, driver::WordOperation::Write.flags(), |issue, stream, address, value, flags| unsafe {
-            issue.write_value_32(stream, address, value, flags)
-        })?;
+        self.word_operation(word, value, driver::WordOperation::Write)?;
         self.stream.flush_submission().map_err(submission)
     }
 
@@ -2457,21 +2840,12 @@ impl DirectBatch {
         &mut self,
         word: &HostWord,
         value: u32,
-        flags: u32,
-        operation: impl FnOnce(&crate::enqueue::Enqueue, Handle, u64, u32, std::ffi::c_uint) -> Option<std::ffi::c_int>,
+        operation: driver::WordOperation,
     ) -> Result<(), ExecutionError> {
         self.ensure_started()?;
-        let context = self.device.context();
-        let _current = context.enter().map_err(submission)?;
-        let status = operation(context.enqueue(), self.stream.raw(), word.mapped.device, value, flags)
-            .ok_or_else(|| {
-                ExecutionError::SubmissionFailed(
-                    "the CUDA driver predates driver API 11.7 stream memory operations".into(),
-                )
-            })?;
-        context
-            .driver
-            .check(status, "stream memory operation")
+        self.device
+            .context()
+            .enqueue_word_op(self.stream.raw(), operation, word.mapped.device, value)
             .map_err(submission)?;
         self.fence.arm(&self.stream);
         Ok(())
@@ -2484,116 +2858,7 @@ impl DirectBatch {
             self.mark_host_gated();
         }
         self.ensure_started()?;
-        let context = self.device.context();
-        let _current = context.enter().map_err(submission)?;
-        match &op.inner {
-            DirectExternalOpInner::BatchMemOp(ops) => {
-                if ops.is_empty() {
-                    return Ok(());
-                }
-                if let Some(batch_fn) = context.driver.stream_batch_mem_op {
-                    let mut raw_ops: Vec<driver::StreamMemOp> = ops
-                        .iter()
-                        .map(|&(kind, addr, val)| kind.to_raw(addr, val))
-                        .collect();
-                    let count = std::ffi::c_uint::try_from(raw_ops.len()).map_err(|_| {
-                        ExecutionError::SubmissionFailed("batch mem op count exceeds u32".into())
-                    })?;
-                    let status = unsafe { batch_fn(self.stream.raw(), count, raw_ops.as_mut_ptr(), 0) };
-                    context
-                        .driver
-                        .check(status, "stream batch mem op")
-                        .map_err(submission)?;
-                } else {
-                    for &(kind, addr, val) in ops {
-                        let status = match kind {
-                            BatchOpKind::WaitGeq => unsafe {
-                                context.enqueue().wait_value_32(self.stream.raw(), addr, val, 0)
-                            },
-                            BatchOpKind::WaitEq => unsafe {
-                                context.enqueue().wait_value_32(self.stream.raw(), addr, val, 1)
-                            },
-                            BatchOpKind::Write => unsafe {
-                                context.enqueue().write_value_32(self.stream.raw(), addr, val, 0)
-                            },
-                        }
-                        .ok_or_else(|| {
-                            ExecutionError::SubmissionFailed(
-                                "CUDA driver lacks stream memory operations".into(),
-                            )
-                        })?;
-                        context
-                            .driver
-                            .check(status, "stream mem op")
-                            .map_err(submission)?;
-                    }
-                }
-            }
-            DirectExternalOpInner::Kernel {
-                function,
-                grid,
-                block,
-                shared_bytes,
-                param_bytes,
-                param_offsets,
-                ..
-            } => {
-                let mut params = DirectExternalOp::kernel_param_ptrs(param_bytes, param_offsets)?;
-                let status = unsafe {
-                    context.enqueue().launch(
-                        false,
-                        function.raw(),
-                        *grid,
-                        *block,
-                        *shared_bytes,
-                        self.stream.raw(),
-                        params.as_mut_ptr(),
-                        std::ptr::null_mut(),
-                    )
-                };
-                context
-                    .driver
-                    .check(status, "external kernel launch")
-                    .map_err(submission)?;
-            }
-            DirectExternalOpInner::MemcpyDtoH {
-                dst_host,
-                src_dev,
-                bytes,
-            } => {
-                if *bytes > 0 {
-                    let status = unsafe {
-                        context
-                            .enqueue()
-                            .download_async((*dst_host as *mut u8).cast(), *src_dev, *bytes, self.stream.raw())
-                    };
-                    context
-                        .driver
-                        .check(status, "external memcpy DtoH")
-                        .map_err(submission)?;
-                }
-            }
-            DirectExternalOpInner::MemcpyHtoD {
-                dst_dev,
-                src_host,
-                bytes,
-            } => {
-                if *bytes > 0 {
-                    let status = unsafe {
-                        context.enqueue().upload_async(
-                            *dst_dev,
-                            (*src_host as *const u8).cast(),
-                            *bytes,
-                            self.stream.raw(),
-                        )
-                    };
-                    context
-                        .driver
-                        .check(status, "external memcpy HtoD")
-                        .map_err(submission)?;
-                }
-            }
-        }
+        issue_external_op_on_stream(self.device.context(), &self.stream, op).map_err(submission)?;
         self.fence.arm(&self.stream);
         Ok(())
     }
@@ -2620,7 +2885,7 @@ impl DirectBatch {
         if acquired_host_gated {
             self.host_gated = Some(self.device.begin_host_gated_flight());
         }
-        if let Err(err) = graph.exec.raw().launch(&self.stream) {
+        if let Err(err) = graph.launch_on_stream(&self.stream) {
             if acquired_host_gated {
                 self.host_gated = None;
             }
@@ -2757,7 +3022,7 @@ impl DirectBatch {
         } else {
             None
         };
-        if let Err(e) = graph.exec.raw().launch(&stream) {
+        if let Err(e) = graph.launch_on_stream(&stream) {
             if !waited.is_empty() {
                 std::mem::forget(waited);
             }
@@ -4185,6 +4450,12 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         else {
             return;
         };
+        if !device.context().driver.supports_native_graphs() {
+            // Single-stream replay on legacy CUDA 11.x drivers serializes sibling
+            // graph nodes; true concurrent DAG sibling execution requires native
+            // CUDA 12 graph support.
+            return;
+        }
         let start_gate = std::sync::Arc::new(HostWord::new(&device).expect("start_gate"));
         let flag = std::sync::Arc::new(HostWord::new(&device).expect("flag"));
         let done = std::sync::Arc::new(HostWord::new(&device).expect("done"));
